@@ -30,10 +30,12 @@
 
 #include <opm/input/eclipse/Parser/ParserKeywords/C.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/D.hpp>
+#include <opm/input/eclipse/Parser/ParserKeywords/E.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/G.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/H.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/N.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/P.hpp>
+#include <opm/input/eclipse/Parser/ParserKeywords/S.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/T.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/V.hpp>
 
@@ -107,6 +109,8 @@ namespace Opm {
 
             const bool isThermal = runspec.hasKeyword<ParserKeywords::THERMAL>();
             const bool isTemp = runspec.hasKeyword<ParserKeywords::TEMP>();
+            const bool isEnthalpy = runspec.hasKeyword<ParserKeywords::ENTHALPY>();
+            m_steam = runspec.hasKeyword<ParserKeywords::STEAM>();
             const bool needTemperature = runspec.hasKeyword<ParserKeywords::CO2STORE>() || runspec.hasKeyword<ParserKeywords::CO2SOL>()
                 || runspec.hasKeyword<ParserKeywords::H2STORE>() || runspec.hasKeyword<ParserKeywords::H2SOL>();
 
@@ -120,6 +124,9 @@ namespace Opm {
             } else if (isThermal) {
                 this->m_useEnthalpy = true;
                 m_energy_type = EnergyModules::FullyImplicitThermal;
+            } else if (isEnthalpy) {
+                // THERMAL and TEMP are rejected together with ENTHALPY by the keyword definitions
+                m_energy_type = EnergyModules::PressureEnthalpy;
             } else if (needTemperature) {
                 m_energy_type = EnergyModules::ConstantTemperature;
             }
@@ -151,6 +158,7 @@ namespace Opm {
         result.m_VAPWAT = true;
         result.m_energy_type = EnergyModules::FullyImplicitThermal;
         result.m_diffuse = true;
+        result.m_steam = true;
         result.m_PRECSALT = true;
         result.m_anyTUNING = true;
 
@@ -222,6 +230,16 @@ namespace Opm {
         return this->m_energy_type == EnergyModules::SequentialImplicitThermal;
     }
 
+    bool SimulationConfig::isEnthalpy() const
+    {
+        return this->m_energy_type == EnergyModules::PressureEnthalpy;
+    }
+
+    bool SimulationConfig::hasSTEAM() const
+    {
+        return this->m_steam;
+    }
+
     EnergyModules SimulationConfig::energyModuleType() const
     {
         return this->m_energy_type;
@@ -261,6 +279,7 @@ namespace Opm {
             && (this->hasVAPWAT() == data.hasVAPWAT())
             && (this->energyModuleType() == data.energyModuleType())
             && (this->isDiffusive() == data.isDiffusive())
+            && (this->hasSTEAM() == data.hasSTEAM())
             && (this->hasPRECSALT() == data.hasPRECSALT())
             && (this->anyTUNING() == data.anyTUNING())
             ;

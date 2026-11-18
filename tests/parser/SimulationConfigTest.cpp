@@ -200,6 +200,11 @@ DIMENS
 )";
     }
 
+    std::string simDeckStringRunspec(const std::string& keywords)
+    {
+        return "RUNSPEC\n\n" + keywords + "\n\nDIMENS\n  10 3 4 /\n";
+    }
+
     std::string simDeckStringCO2STORE()
     {
         return R"(
@@ -371,6 +376,50 @@ BOOST_AUTO_TEST_CASE(SimulationConfig_VAPOIL_DISGAS_VAPWAT) {
     BOOST_CHECK_EQUAL( true , simulationConfig_vd.hasVAPOIL());
     BOOST_CHECK_EQUAL( true , simulationConfig_vd.hasVAPWAT());
 
+}
+
+BOOST_AUTO_TEST_CASE(SimulationConfig_ENTHALPY_STEAM)
+{
+    const auto simConfig = [](const std::string& keywords)
+    {
+        const auto deck = createDeck(simDeckStringRunspec(keywords));
+        const auto tm = TableManager(deck);
+        auto eg = EclipseGrid(10, 3, 4);
+        const auto fp = FieldPropsManager(deck, Phases{true, true, true}, eg, tm);
+        return Opm::SimulationConfig(false, deck, fp);
+    };
+
+    {
+        const auto config = simConfig("ENTHALPY");
+        BOOST_CHECK(config.isEnthalpy());
+        BOOST_CHECK(!config.isThermal());
+        BOOST_CHECK(!config.isTemp());
+        BOOST_CHECK(!config.hasSTEAM());
+        BOOST_CHECK(config.energyModuleType() == EnergyModules::PressureEnthalpy);
+    }
+
+    {
+        const auto config = simConfig("ENTHALPY\nSTEAM");
+        BOOST_CHECK(config.isEnthalpy());
+        BOOST_CHECK(config.hasSTEAM());
+    }
+
+    // STEAM implies water and gas (steam) phases, ENTHALPY activates the energy "phase"
+    {
+        const auto deck = createDeck(simDeckStringRunspec("ENTHALPY\nSTEAM"));
+        const Opm::Runspec runspec(deck);
+        BOOST_CHECK(runspec.phases().active(Opm::Phase::WATER));
+        BOOST_CHECK(runspec.phases().active(Opm::Phase::GAS));
+        BOOST_CHECK(!runspec.phases().active(Opm::Phase::OIL));
+        BOOST_CHECK(runspec.phases().active(Opm::Phase::ENERGY));
+    }
+
+    BOOST_CHECK_THROW(createDeck(simDeckStringRunspec("ENTHALPY\nTHERMAL")), Opm::OpmInputError);
+    BOOST_CHECK_THROW(createDeck(simDeckStringRunspec("THERMAL\nENTHALPY")), Opm::OpmInputError);
+    BOOST_CHECK_THROW(createDeck(simDeckStringRunspec("ENTHALPY\nTEMP")), Opm::OpmInputError);
+    BOOST_CHECK_THROW(createDeck(simDeckStringRunspec("TEMP\nENTHALPY")), Opm::OpmInputError);
+    BOOST_CHECK_THROW(createDeck(simDeckStringRunspec("STEAM")), Opm::OpmInputError);          // needs ENTHALPY
+    BOOST_CHECK_THROW(createDeck(simDeckStringRunspec("OIL\nENTHALPY\nSTEAM")), Opm::OpmInputError);
 }
 
 BOOST_AUTO_TEST_CASE(SimulationConfig_TEMP_THERMAL)

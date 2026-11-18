@@ -1,0 +1,8 @@
+{
+  "name": "STEAM",
+  "sections": [
+    "RUNSPEC"
+  ],
+  "requires": ["ENTHALPY"],
+  "prohibits": ["OIL", "SOLVENT", "CO2STORE", "H2STORE", "MICP"]
+}

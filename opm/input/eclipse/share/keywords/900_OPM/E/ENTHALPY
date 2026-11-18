@@ -1,0 +1,7 @@
+{
+  "name": "ENTHALPY",
+  "sections": [
+    "RUNSPEC"
+  ],
+  "prohibits": ["THERMAL", "TEMP"]
+}

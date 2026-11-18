@@ -59,6 +59,8 @@ namespace Opm {
         bool hasVAPWAT() const;
         bool isThermal() const;
         bool isTemp() const;
+        bool isEnthalpy() const;   //!< ENTHALPY: enthalpy is a primary variable
+        bool hasSTEAM() const;     //!< STEAM: pure water/steam with steam-table properties
         EnergyModules energyModuleType() const;
         bool useEnthalpy() const;
         bool isDiffusive() const;
@@ -85,6 +87,7 @@ namespace Opm {
             serializer(m_energy_type);
             serializer(m_useEnthalpy);
             serializer(m_diffuse);
+            serializer(m_steam);
             serializer(m_PRECSALT);
             serializer(m_anyTUNING);
         }
@@ -105,6 +108,7 @@ namespace Opm {
         bool m_VAPWAT{false};
         bool m_useEnthalpy{false};
         bool m_diffuse{false};
+        bool m_steam{false};
         bool m_PRECSALT{false};
         bool m_anyTUNING{false};
     };

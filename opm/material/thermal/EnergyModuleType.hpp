@@ -36,6 +36,8 @@ namespace Opm {
         ConstantTemperature = 1,
         SequentialImplicitThermal = 2,
         FullyImplicitThermal = 3,
+        //! specific enthalpy is a primary variable (ENTHALPY keyword)
+        PressureEnthalpy = 4,
     };
 } // namespace Opm
 

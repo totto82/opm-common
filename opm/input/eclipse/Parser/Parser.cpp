@@ -841,7 +841,11 @@ void checkKeywordConsistency(const ParserKeyword& parserKeyword,
     }
 
     for (const auto& keyword : parserKeyword.requiredKeywords()) {
-        if (parserState.deck.hasKeyword(keyword)) {
+        // The OPM-specific STEAM keyword implies the WATER and GAS (steam) phases.
+        const auto impliedBySteam = (keyword == "WATER" || keyword == "GAS")
+            && parserState.deck.hasKeyword("STEAM");
+
+        if (impliedBySteam || parserState.deck.hasKeyword(keyword)) {
             // Requisite 'keyword' present.  This is fine.
             continue;
         }
