@@ -142,3 +142,44 @@ BOOST_AUTO_TEST_CASE(TwoPhaseRegion)
         BOOST_CHECK_GT(hLast - hFirst, 1.0e4);
     }
 }
+
+// Saturation data extracted from the tables: self-consistency and comparison with the vapour pressure curve of CO2.
+BOOST_AUTO_TEST_CASE(SaturationData)
+{
+    const auto& ph = Opm::CO2PHTables::instance();
+    std::cout << "dome data for p in [" << ph.minDomePressure() / 1e6 << ", " << ph.maxDomePressure() / 1e6 << "] MPa\n";
+    BOOST_REQUIRE_GT(ph.maxDomePressure(), ph.minDomePressure());
+    // T >= 280 K means psat >= 4.16 MPa; the dome must cover the pressures where liquid CO2 can occur
+    BOOST_CHECK_LT(ph.minDomePressure(), 4.3e6);
+    BOOST_CHECK_GT(ph.maxDomePressure(), 7.2e6);
+
+    Scalar maxTsatErr = 0, maxClapeyron = 0;
+    for (Scalar p = ph.minDomePressure() + 1.0e4; p < ph.maxDomePressure() - 1.0e4; p += 9.7e4) {
+        const Eval pe(p);
+        const Scalar Tsat = ph.saturationTemperature(pe).value();
+        const Scalar hl = ph.saturatedLiquidEnthalpy(pe).value();
+        const Scalar hv = ph.saturatedVaporEnthalpy(pe).value();
+        const Scalar rl = ph.saturatedLiquidDensity(pe).value();
+        const Scalar rv = ph.saturatedVaporDensity(pe).value();
+        BOOST_REQUIRE_LT(hl, hv);
+        BOOST_REQUIRE_GT(rl, rv);
+        // saturation temperature against the vapour pressure curve
+        maxTsatErr = std::max(maxTsatErr, std::abs(saturationTemperature(p) - Tsat));
+        // Clapeyron: dp/dT = (hv - hl) / (T (1/rv - 1/rl)), dp/dT from the vapour pressure curve
+        const Scalar dT = 1.0e-3;
+        const Scalar dpdT = (CO2::vaporPressure(Tsat + dT) - CO2::vaporPressure(Tsat - dT)) / (2 * dT);
+        const Scalar clapeyron = (hv - hl) / (Tsat * (1.0 / rv - 1.0 / rl));
+        maxClapeyron = std::max(maxClapeyron, std::abs(clapeyron - dpdT) / dpdT);
+    }
+    std::cout << "max |Tsat(table) - Tsat(vapour pressure)| " << maxTsatErr << " K, max Clapeyron relative error "
+              << maxClapeyron << "\n";
+    BOOST_CHECK_SMALL(maxTsatErr, 0.05);
+    BOOST_CHECK_SMALL(maxClapeyron, 0.05);
+
+    // two known points (NIST): at 20 C the saturated liquid is about 773 and the vapour 194.5 kg/m3, hv-hl about 154 kJ/kg
+    const Scalar p20 = CO2::vaporPressure(293.15);
+    BOOST_CHECK_CLOSE(ph.saturatedLiquidDensity(Eval(p20)).value(), 773.0, 3.0);
+    BOOST_CHECK_CLOSE(ph.saturatedVaporDensity(Eval(p20)).value(), 194.5, 2.0);
+    BOOST_CHECK_CLOSE(ph.saturatedVaporEnthalpy(Eval(p20)).value() - ph.saturatedLiquidEnthalpy(Eval(p20)).value(),
+                      1.54e5, 5.0);
+}

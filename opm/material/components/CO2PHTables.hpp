@@ -88,12 +88,45 @@ public:
     Evaluation temperature(const Evaluation& p, const Evaluation& h) const
     { return temperature_.eval(h, p); }
 
+    /*!
+     * Saturation data of the two-phase region (vapour-liquid equilibrium of pure CO2).
+     *
+     * The tables only hold the homogeneous mixture density in the two-phase region. The saturated
+     * liquid and vapour enthalpies and densities are therefore extracted from the tables, one pressure
+     * column at a time: the temperature is constant and the specific volume is linear in the
+     * enthalpy in the two-phase region, and the single-phase branches on both sides are extrapolated
+     * to meet that line. This is approximate (errors of the order of the grid spacing in h, 2 kJ/kg,
+     * are expected); exact saturation tables should replace it. The data exists for
+     * minDomePressure() <= p <= maxDomePressure(): below it the saturated liquid is outside the enthalpy
+     * range of the tables, above it the two-phase region is only a few grid points wide.
+     */
+    double minDomePressure() const { return domeMinPressure_; }
+    double maxDomePressure() const { return domeMaxPressure_; }
+    bool hasDome(double p) const { return p >= domeMinPressure_ && p <= domeMaxPressure_; }
+
+    template <class Evaluation>
+    Evaluation saturationTemperature(const Evaluation& p) const { return Tsat_.eval(p); }
+    template <class Evaluation>
+    Evaluation saturatedLiquidEnthalpy(const Evaluation& p) const { return hl_.eval(p); }
+    template <class Evaluation>
+    Evaluation saturatedVaporEnthalpy(const Evaluation& p) const { return hv_.eval(p); }
+    template <class Evaluation>
+    Evaluation saturatedLiquidDensity(const Evaluation& p) const { return rhoL_.eval(p); }
+    template <class Evaluation>
+    Evaluation saturatedVaporDensity(const Evaluation& p) const { return rhoV_.eval(p); }
+
 private:
     CO2PHTables();
+
+    void extractSaturationData_();
 
     double hMin_, hMax_, pMin_, pMax_;
     UniformHermiteTable2D density_;
     UniformHermiteTable2D temperature_;
+
+    double domeMinPressure_{0.0};
+    double domeMaxPressure_{0.0};
+    UniformHermiteTable1D Tsat_, hl_, hv_, rhoL_, rhoV_;
 };
 
 } // namespace Opm
