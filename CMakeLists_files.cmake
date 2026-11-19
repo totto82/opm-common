@@ -751,6 +751,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_water_pvt_regions.cpp
   tests/material/test_waterphflash.cpp
   tests/material/test_tabulatedsteamprovider.cpp
+  tests/material/test_co2brineprovider.cpp
   tests/material/test_co2ph.cpp
   tests/material/test_co2storefluidsystem.cpp
   tests/material/test_co2phtables.cpp
@@ -1425,6 +1426,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/constraintsolvers/PTFlashMethod.hpp
   opm/material/constraintsolvers/RachfordRice.hpp
   opm/material/constraintsolvers/SaturationPressure.hpp
+  opm/material/constraintsolvers/Co2BrinePressureEnthalpyProvider.hpp
   opm/material/constraintsolvers/PressureEnthalpyProvider.hpp
   opm/material/constraintsolvers/SteamProviderState.hpp
   opm/material/constraintsolvers/TabulatedSteamPressureEnthalpyProvider.hpp

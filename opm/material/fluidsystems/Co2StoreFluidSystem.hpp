@@ -159,6 +159,9 @@ public:
                                          Evaluation& XCO2aqueous, Evaluation& XBrineGas)
     {
         init();
+        // the (T,p) tables of CO2 that the correlations read end at 280 K and 400 K; iterates and states at the
+        // ends of the temperature range of a model must not fall off them by round-off
+        const Evaluation Tc = min(max(T, Evaluation(280.0)), Evaluation(400.0));
         // Activity model for the salt-out effect, as in BrineCO2FluidSystem
         constexpr int activityModel = 3;
         SaltArray<Evaluation, SaltMassFraction> salinityArray;
@@ -170,7 +173,7 @@ public:
         salinityArray[SaltIndex::CL] = (mCl / mNaCl) * Evaluation(salinity);
 
         Evaluation xlCO2, xgH2O;
-        BinaryCoeffBrineCO2::calculateMoleFractions(co2Tables(), T, p, salinityArray,
+        BinaryCoeffBrineCO2::calculateMoleFractions(co2Tables(), Tc, p, salinityArray,
                                                     /*knownPhaseIdx=*/-1, xlCO2, xgH2O, activityModel);
         xlCO2 = max(0.0, min(1.0, xlCO2));
         xgH2O = max(0.0, min(1.0, xgH2O));
@@ -196,7 +199,8 @@ public:
     static Evaluation aqueousEnthalpy(const Evaluation& T, const Evaluation& p, const Evaluation& XCO2)
     {
         init();
-        const AqueousState<Evaluation> fs(T, p, XCO2);
+        // the dissolution term reads the (T,p) tables of CO2, which end at 280 K and 400 K
+        const AqueousState<Evaluation> fs(min(max(T, Evaluation(280.0)), Evaluation(400.0)), p, XCO2);
         typename BrineCo2::template ParameterCache<Evaluation> cache;
         return BrineCo2::enthalpy(fs, cache, BrineCo2::liquidPhaseIdx);
     }
