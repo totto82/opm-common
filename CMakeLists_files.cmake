@@ -372,6 +372,7 @@ list(APPEND MAIN_SOURCE_FILES
   opm/material/common/Tabulated1DFunction.cpp
   opm/material/common/TridiagonalMatrix.cpp
   opm/material/common/UniformXTabulated2DFunction.cpp
+  opm/material/components/CO2PHTables.cpp
   opm/material/components/CO2Tables.cpp
   opm/material/components/H2.cpp
   opm/material/densead/Evaluation.cpp
@@ -750,6 +751,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_water_pvt_regions.cpp
   tests/material/test_waterphflash.cpp
   tests/material/test_tabulatedsteamprovider.cpp
+  tests/material/test_co2phtables.cpp
 )
 
 if(dune-common_FOUND)
@@ -1370,6 +1372,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/common/Spline.hpp
   opm/material/common/Tabulated1DFunction.hpp
   opm/material/common/TridiagonalMatrix.hpp
+  opm/material/common/UniformHermiteTables.hpp
   opm/material/common/UniformTabulated2DFunction.hpp
   opm/material/common/UniformXTabulated2DFunction.hpp
   opm/material/common/UniformXTabulated2DFunctionBuilder.hpp
@@ -1383,6 +1386,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/components/CaIon.hpp
   opm/material/components/ClIon.hpp
   opm/material/components/CO2.hpp
+  opm/material/components/CO2PHTables.hpp
   opm/material/components/CO2Tables.hpp
   opm/material/components/Component.hpp
   opm/material/components/ComponentCp.hpp
