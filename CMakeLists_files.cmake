@@ -751,6 +751,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_water_pvt_regions.cpp
   tests/material/test_waterphflash.cpp
   tests/material/test_tabulatedsteamprovider.cpp
+  tests/material/test_co2ph.cpp
   tests/material/test_co2phtables.cpp
 )
 
@@ -1386,6 +1387,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/components/CaIon.hpp
   opm/material/components/ClIon.hpp
   opm/material/components/CO2.hpp
+  opm/material/components/CO2PH.hpp
   opm/material/components/CO2PHTables.hpp
   opm/material/components/CO2Tables.hpp
   opm/material/components/Component.hpp

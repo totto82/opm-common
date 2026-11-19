@@ -67,6 +67,7 @@ struct DomeColumn
 {
     bool ok{false};
     double Tsat{0}, hl{0}, hv{0}, rhoL{0}, rhoV{0};
+    int i0{0}, i1{0};   // first and last enthalpy node of the two-phase region
 };
 
 // quadratic through (x[k], y[k]), k = 0..2
@@ -106,6 +107,8 @@ DomeColumn extractColumn(int j)
     }
 
     DomeColumn col;
+    col.i0 = i0;
+    col.i1 = i1;
     col.Tsat = T(i0 + bestLen / 2);
 
     // the specific volume is linear in h inside the two-phase region: v = a + b h
@@ -136,6 +139,29 @@ DomeColumn extractColumn(int j)
     col.rhoV = 1.0 / line(col.hv);
     col.ok = col.hl < col.hv && col.rhoL > col.rhoV && col.rhoV > 0.0;
     return col;
+}
+
+// cubic Hermite interpolation through (x[k], y[k]) with increasing x and three-point tangents
+double hermiteNonuniform(const std::vector<double>& x, const std::vector<double>& y, double at)
+{
+    const std::size_t n = x.size();
+    const auto slope = [&](std::size_t k) { return (y[k + 1] - y[k]) / (x[k + 1] - x[k]); };
+    const auto tangent = [&](std::size_t k) {
+        if (k == 0) {
+            return slope(0) + (slope(0) - slope(1)) * (x[1] - x[0]) / (x[2] - x[0]);
+        }
+        if (k == n - 1) {
+            return slope(n - 2) + (slope(n - 2) - slope(n - 3)) * (x[n - 1] - x[n - 2]) / (x[n - 1] - x[n - 3]);
+        }
+        return (slope(k - 1) * (x[k + 1] - x[k]) + slope(k) * (x[k] - x[k - 1])) / (x[k + 1] - x[k - 1]);
+    };
+    std::size_t k = std::upper_bound(x.begin(), x.end(), at) - x.begin();
+    k = k == 0 ? 0 : std::min(k - 1, n - 2);
+    const double dx = x[k + 1] - x[k];
+    const double s = (at - x[k]) / dx;
+    const double s2 = s * s, s3 = s2 * s;
+    return (2 * s3 - 3 * s2 + 1) * y[k] + (s3 - 2 * s2 + s) * dx * tangent(k)
+         + (-2 * s3 + 3 * s2) * y[k + 1] + (s3 - s2) * dx * tangent(k + 1);
 }
 
 } // namespace
@@ -174,6 +200,57 @@ void CO2PHTables::extractSaturationData_()
     const double p0 = pMin_ + bestStart * dp;
     domeMinPressure_ = p0;
     domeMaxPressure_ = p0 + (bestLen - 1) * dp;
+    // single-phase tables that follow the edges of the two-phase region
+    {
+        using DT = co2PHTabulatedDensityTraits;
+        using TT = co2PHTabulatedTemperatureTraits;
+        constexpr int nx = DT::numX;
+        const double dh = (DT::xMax - DT::xMin) / (nx - 1);
+        constexpr int nxiLiquid = 64, nxiVapor = 128;
+        std::vector<double> lT(static_cast<std::size_t>(nxiLiquid) * bestLen), lR(lT.size());
+        std::vector<double> vT(static_cast<std::size_t>(nxiVapor) * bestLen), vR(vT.size());
+
+        for (int c = 0; c < bestLen; ++c) {
+            const int j = bestStart + c;
+            const auto& col = cols[j];
+
+            // liquid side: nodes below the two-phase region and the saturated liquid point
+            std::vector<double> xs, yT, yR;
+            for (int i = 0; i < col.i0; ++i) {
+                xs.push_back(hMin_ + i * dh);
+                yT.push_back(TT::vals[i][j]);
+                yR.push_back(std::log(DT::vals[i][j]));
+            }
+            xs.push_back(col.hl); yT.push_back(col.Tsat); yR.push_back(std::log(col.rhoL));
+            for (int k = 0; k < nxiLiquid; ++k) {
+                const double xi = static_cast<double>(k) / (nxiLiquid - 1);
+                const double hh = k == nxiLiquid - 1 ? col.hl : hMin_ + xi * (col.hl - hMin_);
+                lT[static_cast<std::size_t>(k) * bestLen + c] = hermiteNonuniform(xs, yT, hh);
+                lR[static_cast<std::size_t>(k) * bestLen + c] = hermiteNonuniform(xs, yR, hh);
+            }
+
+            // vapour side: the saturated vapour point and the nodes above the two-phase region
+            xs.clear(); yT.clear(); yR.clear();
+            xs.push_back(col.hv); yT.push_back(col.Tsat); yR.push_back(std::log(col.rhoV));
+            for (int i = col.i1 + 1; i < nx; ++i) {
+                xs.push_back(hMin_ + i * dh);
+                yT.push_back(TT::vals[i][j]);
+                yR.push_back(std::log(DT::vals[i][j]));
+            }
+            for (int k = 0; k < nxiVapor; ++k) {
+                const double xi = static_cast<double>(k) / (nxiVapor - 1);
+                const double hh = k == 0 ? col.hv : (k == nxiVapor - 1 ? hMax_ : col.hv + xi * (hMax_ - col.hv));
+                vT[static_cast<std::size_t>(k) * bestLen + c] = hermiteNonuniform(xs, yT, hh);
+                vR[static_cast<std::size_t>(k) * bestLen + c] = hermiteNonuniform(xs, yR, hh);
+            }
+        }
+        // x: normalised enthalpy, z: pressure
+        liquidT_.init(0.0, 1.0 / (nxiLiquid - 1), p0, dp, nxiLiquid, bestLen, std::move(lT));
+        liquidLnRho_.init(0.0, 1.0 / (nxiLiquid - 1), p0, dp, nxiLiquid, bestLen, std::move(lR));
+        vaporT_.init(0.0, 1.0 / (nxiVapor - 1), p0, dp, nxiVapor, bestLen, std::move(vT));
+        vaporLnRho_.init(0.0, 1.0 / (nxiVapor - 1), p0, dp, nxiVapor, bestLen, std::move(vR));
+    }
+
     Tsat_.init(p0, dp, std::move(Tsat));
     hl_.init(p0, dp, std::move(hl));
     hv_.init(p0, dp, std::move(hv));

@@ -32,12 +32,19 @@
  *
  * The tables are interpolated with bicubic Hermite polynomials (C1), evaluated in the arithmetic
  * of the arguments. T(p,h) and rho(p,h) are not differentiable at the edges of the two-phase
- * region, and a uniform grid does not follow them, so the interpolation is smoothed there.
+ * region, and a uniform grid does not follow them: a cell that contains an edge is smoothed, which
+ * gives jumps of up to 0.3 K and 3% in the density of the liquid at the edge. Where the saturation data
+ * exists (see below), density() and temperature() therefore use tables that are resampled from the
+ * original nodes onto grids that follow the edges: a normalised enthalpy coordinate between the lowest
+ * enthalpy and the saturated liquid enthalpy hl(p), and between the saturated vapour enthalpy hv(p) and the
+ * highest enthalpy. Inside the two-phase region T is Tsat(p) and the density is the mixture density of
+ * the saturated phases. rawDensity() and rawTemperature() give the original tables.
  */
 #ifndef OPM_CO2_PH_TABLES_HPP
 #define OPM_CO2_PH_TABLES_HPP
 
 #include <opm/material/common/UniformHermiteTables.hpp>
+#include <opm/material/densead/Math.hpp>
 
 namespace Opm {
 
@@ -81,11 +88,54 @@ public:
     //! density [kg/m3] (homogeneous mixture density in the two-phase region)
     template <class Evaluation>
     Evaluation density(const Evaluation& p, const Evaluation& h) const
-    { return density_.eval(h, p); }
+    {
+        const double pv = MathToolbox<Evaluation>::scalarValue(p);
+        if (!hasDome(pv)) {
+            return rawDensity(p, h);
+        }
+        const double hv = MathToolbox<Evaluation>::scalarValue(h);
+        const Evaluation hl = hl_.eval(p);
+        if (hv <= MathToolbox<Evaluation>::scalarValue(hl)) {
+            using std::exp;
+            return exp(liquidLnRho_.eval((h - hMin_) / (hl - hMin_), p));
+        }
+        const Evaluation hg = hv_.eval(p);
+        if (hv >= MathToolbox<Evaluation>::scalarValue(hg)) {
+            using std::exp;
+            return exp(vaporLnRho_.eval((h - hg) / (hMax_ - hg), p));
+        }
+        // homogeneous mixture of the saturated liquid and vapour
+        const Evaluation x = (h - hl) / (hg - hl);
+        return 1.0 / (x / rhoV_.eval(p) + (1.0 - x) / rhoL_.eval(p));
+    }
 
     //! temperature [K] (the saturation temperature in the two-phase region)
     template <class Evaluation>
     Evaluation temperature(const Evaluation& p, const Evaluation& h) const
+    {
+        const double pv = MathToolbox<Evaluation>::scalarValue(p);
+        if (!hasDome(pv)) {
+            return rawTemperature(p, h);
+        }
+        const double hv = MathToolbox<Evaluation>::scalarValue(h);
+        const Evaluation hl = hl_.eval(p);
+        if (hv <= MathToolbox<Evaluation>::scalarValue(hl)) {
+            return liquidT_.eval((h - hMin_) / (hl - hMin_), p);
+        }
+        const Evaluation hg = hv_.eval(p);
+        if (hv >= MathToolbox<Evaluation>::scalarValue(hg)) {
+            return vaporT_.eval((h - hg) / (hMax_ - hg), p);
+        }
+        return Tsat_.eval(p);
+    }
+
+    //! the tables as they are generated, on the uniform grid (smoothed across the edges of the two-phase region)
+    template <class Evaluation>
+    Evaluation rawDensity(const Evaluation& p, const Evaluation& h) const
+    { return density_.eval(h, p); }
+
+    template <class Evaluation>
+    Evaluation rawTemperature(const Evaluation& p, const Evaluation& h) const
     { return temperature_.eval(h, p); }
 
     /*!
@@ -127,6 +177,8 @@ private:
     double domeMinPressure_{0.0};
     double domeMaxPressure_{0.0};
     UniformHermiteTable1D Tsat_, hl_, hv_, rhoL_, rhoV_;
+    // single-phase tables that follow the edges of the two-phase region, on (normalised enthalpy, pressure)
+    UniformHermiteTable2D liquidT_, liquidLnRho_, vaporT_, vaporLnRho_;
 };
 
 } // namespace Opm
