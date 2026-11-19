@@ -81,6 +81,12 @@ public:
     static constexpr int BrineIdx = BrineCo2::BrineIdx;
     static constexpr int CO2Idx = BrineCo2::CO2Idx;
 
+    // component indices under the names of the black-oil components that the output code uses:
+    // water is brine, gas is CO2 (the liquid CO2 is a phase of the CO2 component, there is no oil component)
+    static constexpr int waterCompIdx = BrineIdx;
+    static constexpr int gasCompIdx = CO2Idx;
+    static constexpr int oilCompIdx = -1;
+
     //! reference ("surface") conditions, as in the black-oil fluid system
     static constexpr Scalar surfaceTemperature = 288.71;  // 15.56 C
     static constexpr Scalar surfacePressure = 101325.0;

@@ -31,6 +31,7 @@
 #include <opm/input/eclipse/EclipseState/Tables/TableManager.hpp>
 
 #include <opm/material/fluidsystems/BlackOilDefaultFluidSystemIndices.hpp>
+#include <opm/material/fluidsystems/Co2StoreFluidSystem.hpp>
 #include <opm/material/fluidsystems/SteamFluidSystem.hpp>
 #include <opm/material/fluidsystems/BlackOilFluidSystem.hpp>
 
@@ -284,5 +285,6 @@ using FS = BlackOilFluidSystem<T, BlackOilDefaultFluidSystemIndices>;
 template class EclThermalLawManager<double, FS<double>>;
 template class EclThermalLawManager<float,  FS<float>>;
 template class EclThermalLawManager<double, SteamFluidSystem<double>>;
+template class EclThermalLawManager<double, Co2StoreFluidSystem<double>>;
 
 } // namespace Opm
