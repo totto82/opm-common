@@ -752,6 +752,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_waterphflash.cpp
   tests/material/test_tabulatedsteamprovider.cpp
   tests/material/test_co2ph.cpp
+  tests/material/test_co2storefluidsystem.cpp
   tests/material/test_co2phtables.cpp
 )
 
@@ -1531,6 +1532,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/fluidsystems/BlackOilFluidSystemNonStatic.hpp
   opm/material/fluidsystems/BlackOilFluidSystem_macrotemplate.hpp
   opm/material/fluidsystems/BlackOilFunctions.hpp
+  opm/material/fluidsystems/Co2StoreFluidSystem.hpp
   opm/material/fluidsystems/BrineCO2FluidSystem.hpp
   opm/material/fluidsystems/GasPhase.hpp
   opm/material/fluidsystems/GenericOilGasWaterFluidSystem.hpp
