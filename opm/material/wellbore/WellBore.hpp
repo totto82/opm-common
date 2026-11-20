@@ -797,11 +797,60 @@ private:
         }
     }
 
+    /*!
+     * Secant iteration for a root of f from a guess, where f increases through zero at the root. The root is only
+     * accepted if the slope is positive (the stable root of a producer, the root of the negated remaining flow of an
+     * injector) and the pressure stays within (lo, hi); the caller checks the residual. Values that are not
+     * finite or are sentinels of invalid states give up.
+     */
+    template <class F>
+    static std::optional<Scalar> secant_(const F& f, Scalar x0, Scalar lo, Scalar hi, Scalar xtol)
+    {
+        constexpr Scalar invalid = 1.0e20;
+        Scalar f0 = f(x0);
+        if (!(std::abs(f0) < invalid)) {
+            return std::nullopt;
+        }
+        // the second point: towards the root of an increasing function
+        Scalar x1 = f0 > 0.0 ? x0 * (1.0 - 1.0e-4) : x0 * (1.0 + 1.0e-4);
+        if (x1 <= lo || x1 >= hi) {
+            return std::nullopt;
+        }
+        Scalar f1 = f(x1);
+        for (int it = 0; it < 12; ++it) {
+            if (!(std::abs(f1) < invalid)) {
+                return std::nullopt;
+            }
+            const Scalar slope = (f1 - f0) / (x1 - x0);
+            if (!(slope > 0.0)) {
+                return std::nullopt;
+            }
+            const Scalar x2 = x1 - f1 / slope;
+            if (!(x2 > lo && x2 < hi)) {
+                return std::nullopt;
+            }
+            if (std::abs(x2 - x1) < xtol) {
+                return x2;
+            }
+            x0 = x1;
+            f0 = f1;
+            x1 = x2;
+            f1 = f(x1);
+        }
+        return std::nullopt;
+    }
+
     //! The stable root of the producer from a guess: f(pb) = pressure at the surface - head pressure rises with pb.
     template <class F>
     std::optional<Scalar> warmProducer_(const F& f, Scalar guess, Scalar pHigh, Scalar head) const
     {
         const Scalar pMin = Fluid::minPressure();
+        // secant iteration: a few marches if the guess is good; its result is checked by the delivered pressure
+        if (const auto pb = secant_(f, guess, pMin, pHigh, 1e-10 * pHigh)) {
+            if (std::abs(f(*pb)) < 1e-6 * head) {
+                return pb;
+            }
+        }
         Scalar step = 1.0e-5 * guess;
         Scalar a = guess;       // the end of the bracket that was evaluated last
         Scalar fa = f(a);
@@ -839,6 +888,13 @@ private:
         const auto fGuess = remaining(guess);
         if (!fGuess) {
             return std::nullopt;
+        }
+        {
+            // secant iteration on the negated remaining flow (increasing); the caller checks the remaining flow
+            const auto g = [&](Scalar ps) { const auto w = remaining(ps); return w ? -*w : (ps > guess ? 1.0e30 : -1.0e30); };
+            if (const auto ps = secant_(g, guess, pMin, pMax, 1e-10 * guess)) {
+                return ps;
+            }
         }
         Scalar a = guess;
         Scalar fa = *fGuess;

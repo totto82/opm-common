@@ -373,3 +373,53 @@ BOOST_AUTO_TEST_CASE(Co2InjectorWithHeatLoss)
     }
     BOOST_CHECK_CLOSE(rh.perforationRate[0], rh.massFlow, 1e-6);
 }
+
+BOOST_AUTO_TEST_CASE(WarmStartedSolvesOfCo2Wells)
+{
+    using Clock = std::chrono::steady_clock;
+    const Scalar H = 1500.0, pRes = 200 * bar, TRes = 340.0;
+    Scalar Xeq, Yeq;
+    equilibrium(TRes, pRes, Xeq, Yeq);
+    Geometry geo = Geometry::vertical(H, 0.2);
+    geo.maxStepLength = 25.0;
+    auto perf = Fluid::perforation(H, pRes, TRes, 1.0, 0.9 * Xeq, 0.0, 1.0e-12);
+    perf.productivity = 1e-5;
+    const Well producer(geo, {perf});
+    const auto seconds = [](auto&& f) {
+        const auto t0 = Clock::now();
+        f();
+        return std::chrono::duration<double>(Clock::now() - t0).count();
+    };
+    Opm::WellBoreResult<Scalar> cold, warm;
+    const auto n0 = producer.marchCount();
+    const double tCold = seconds([&] { cold = producer.solveProducer(40 * bar); });
+    const auto nCold = producer.marchCount() - n0;
+    const auto n1 = producer.marchCount();
+    const double tWarm = seconds([&] { warm = producer.solveProducer(40 * bar, cold.bottomHolePressure * (1.0 + 1e-3)); });
+    const auto nWarm = producer.marchCount() - n1;
+    std::cout << "exsolving brine producer: cold " << tCold << " s (" << nCold << " marches), hint 0.1% off " << tWarm << " s ("
+              << nWarm << " marches)\n";
+    BOOST_CHECK_CLOSE(warm.bottomHolePressure, cold.bottomHolePressure, 1e-7);
+    BOOST_CHECK_CLOSE(warm.massFlow, cold.massFlow, 1e-6);
+    BOOST_CHECK_LE(nWarm, nCold / 2);
+    BOOST_CHECK_LT(tWarm, 0.6 * tCold);
+
+    // a CO2 injector
+    Perf iperf;
+    iperf.md = 1000.0;
+    iperf.pressure = 125 * bar;
+    iperf.injectivity = 2.0e-8;
+    Geometry igeo = Geometry::vertical(1000.0, 0.15);
+    igeo.maxStepLength = 25.0;
+    const Well injector(igeo, {iperf});
+    const auto m0 = injector.marchCount();
+    const auto coldI = injector.solveInjector(0.02, 283.15, Fluid::Stream{1.0, 0.0});
+    const auto mCold = injector.marchCount() - m0;
+    const auto m1 = injector.marchCount();
+    const auto warmI = injector.solveInjector(0.02, 283.15, Fluid::Stream{1.0, 0.0}, coldI.surfacePressure * (1.0 - 1e-3));
+    const auto mWarm = injector.marchCount() - m1;
+    std::cout << "CO2 injector: cold " << mCold << " marches, hint 0.1% off " << mWarm << " marches\n";
+    BOOST_CHECK_CLOSE(warmI.surfacePressure, coldI.surfacePressure, 1e-6);
+    BOOST_CHECK_CLOSE(warmI.massFlow, coldI.massFlow, 1e-8);
+    BOOST_CHECK_LE(mWarm, mCold / 10);
+}
