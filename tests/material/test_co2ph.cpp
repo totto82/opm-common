@@ -128,9 +128,9 @@ BOOST_AUTO_TEST_CASE(ContinuityAtTheDomeEdges)
                                std::abs(c.temperature.value() - d.temperature.value())});
     }
     std::cout << "jump across the dome edges: density " << maxRho << ", viscosity " << maxMu << ", T " << maxT << " K\n";
-    BOOST_CHECK_SMALL(maxRho, 1.0e-2);
-    BOOST_CHECK_SMALL(maxMu, 1.0e-2);
-    BOOST_CHECK_SMALL(maxT, 0.1);
+    BOOST_CHECK_SMALL(maxRho, 1.0e-4);
+    BOOST_CHECK_SMALL(maxMu, 1.0e-4);
+    BOOST_CHECK_SMALL(maxT, 2.0e-3);
 }
 
 // The viscosity correlation with the table density reproduces the one of CO2.hpp with the (T,p) tables.

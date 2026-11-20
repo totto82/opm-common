@@ -32,13 +32,16 @@
  *
  * The tables are interpolated with bicubic Hermite polynomials (C1), evaluated in the arithmetic
  * of the arguments. T(p,h) and rho(p,h) are not differentiable at the edges of the two-phase
- * region, and a uniform grid does not follow them: a cell that contains an edge is smoothed, which
- * gives jumps of up to 0.3 K and 3% in the density of the liquid at the edge. Where the saturation data
- * exists (see below), density() and temperature() therefore use tables that are resampled from the
- * original nodes onto grids that follow the edges: a normalised enthalpy coordinate between the lowest
- * enthalpy and the saturated liquid enthalpy hl(p), and between the saturated vapour enthalpy hv(p) and the
- * highest enthalpy. Inside the two-phase region T is Tsat(p) and the density is the mixture density of
- * the saturated phases. rawDensity() and rawTemperature() give the original tables.
+ * region, and the uniform grid of the p-h tables does not follow them: a cell that contains an edge is
+ * smoothed, which gives jumps of up to 0.3 K and 3% in the density of the liquid at the edge. Inside
+ * the pressure range of the saturation data (see below), density() and temperature() therefore use the
+ * exact saturation curves and single-phase tables that follow the edges: a normalised enthalpy
+ * coordinate between the lowest enthalpy and the saturated liquid enthalpy hl(p), and between the
+ * saturated vapour enthalpy hv(p) and the highest enthalpy. All of these are generated directly with
+ * CoolProp (opm_tables_coolprop_sat.py, co2tables_sat.inc) on a pressure grid that is uniform in
+ * (p_c - p)^(1/3), which resolves the critical point. Inside the two-phase region T is Tsat(p) and the
+ * density is the mixture density of the saturated phases. rawDensity() and rawTemperature() give the
+ * original tables.
  */
 #ifndef OPM_CO2_PH_TABLES_HPP
 #define OPM_CO2_PH_TABLES_HPP
@@ -82,11 +85,17 @@ struct co2SaturationTraits
     static const double criticalTemperature;
     static const double qMin;   // q of the first point (lowest pressure)
     static const double qMax;   // q of the last point (highest pressure)
+    static const double hMin;   // enthalpy range of the edge tables (that of the p-h tables)
+    static const double hMax;
     static const double Tsat[200];
     static const double hl[200];
     static const double hv[200];
     static const double rhoL[200];
     static const double rhoV[200];
+    static const double liquidT[64 * 200];        // [xi][q], xi = (h - hMin) / (hl - hMin)
+    static const double liquidLnRho[64 * 200];
+    static const double vaporT[128 * 200];        // [xi][q], xi = (h - hv) / (hMax - hv)
+    static const double vaporLnRho[128 * 200];
 };
 
 class CO2PHTables
@@ -109,19 +118,20 @@ public:
             return rawDensity(p, h);
         }
         const double hv = MathToolbox<Evaluation>::scalarValue(h);
-        const Evaluation hl = hl_.eval(satCoordinate(p));
+        const Evaluation q = satCoordinate(p);
+        const Evaluation hl = hl_.eval(q);
         if (hv <= MathToolbox<Evaluation>::scalarValue(hl)) {
             using std::exp;
-            return exp(liquidLnRho_.eval((h - hMin_) / (hl - hMin_), p));
+            return exp(liquidLnRho_.eval((h - hMin_) / (hl - hMin_), q));
         }
-        const Evaluation hg = hv_.eval(satCoordinate(p));
+        const Evaluation hg = hv_.eval(q);
         if (hv >= MathToolbox<Evaluation>::scalarValue(hg)) {
             using std::exp;
-            return exp(vaporLnRho_.eval((h - hg) / (hMax_ - hg), p));
+            return exp(vaporLnRho_.eval((h - hg) / (hMax_ - hg), q));
         }
         // homogeneous mixture of the saturated liquid and vapour
         const Evaluation x = (h - hl) / (hg - hl);
-        return 1.0 / (x / rhoV_.eval(satCoordinate(p)) + (1.0 - x) / rhoL_.eval(satCoordinate(p)));
+        return 1.0 / (x / rhoV_.eval(q) + (1.0 - x) / rhoL_.eval(q));
     }
 
     //! temperature [K] (the saturation temperature in the two-phase region)
@@ -133,15 +143,16 @@ public:
             return rawTemperature(p, h);
         }
         const double hv = MathToolbox<Evaluation>::scalarValue(h);
-        const Evaluation hl = hl_.eval(satCoordinate(p));
+        const Evaluation q = satCoordinate(p);
+        const Evaluation hl = hl_.eval(q);
         if (hv <= MathToolbox<Evaluation>::scalarValue(hl)) {
-            return liquidT_.eval((h - hMin_) / (hl - hMin_), p);
+            return liquidT_.eval((h - hMin_) / (hl - hMin_), q);
         }
-        const Evaluation hg = hv_.eval(satCoordinate(p));
+        const Evaluation hg = hv_.eval(q);
         if (hv >= MathToolbox<Evaluation>::scalarValue(hg)) {
-            return vaporT_.eval((h - hg) / (hMax_ - hg), p);
+            return vaporT_.eval((h - hg) / (hMax_ - hg), q);
         }
-        return Tsat_.eval(satCoordinate(p));
+        return Tsat_.eval(q);
     }
 
     //! the tables as they are generated, on the uniform grid (smoothed across the edges of the two-phase region)
@@ -157,9 +168,9 @@ public:
      * Saturation data of the two-phase region (vapour-liquid equilibrium of pure CO2), tabulated from
      * CoolProp in the same reference state as the p-h tables (see opm_tables_coolprop_sat.py).
      *
-     * The data exists for minDomePressure() <= p <= maxDomePressure(). Below it the saturated liquid is
-     * (almost) outside the enthalpy range of the p-h tables, so that the liquid branch cannot be resolved;
-     * the upper end is 2 kPa below the critical pressure.
+     * The data exists for minDomePressure() <= p <= maxDomePressure(). Below it the saturated liquid
+     * enthalpy is below the lowest enthalpy of the p-h tables (regenerate the tables with a lower -h1 and
+     * -p1 to extend it), the upper end is 2 kPa below the critical pressure.
      */
     double minDomePressure() const { return domeMinPressure_; }
     double maxDomePressure() const { return domeMaxPressure_; }
@@ -199,7 +210,7 @@ private:
     double domeMinPressure_{0.0};
     double domeMaxPressure_{0.0};
     UniformHermiteTable1D Tsat_, hl_, hv_, rhoL_, rhoV_;
-    // single-phase tables that follow the edges of the two-phase region, on (normalised enthalpy, pressure)
+    // single-phase tables that follow the edges of the two-phase region, on (normalised enthalpy, (p_c - p)^(1/3))
     UniformHermiteTable2D liquidT_, liquidLnRho_, vaporT_, vaporLnRho_;
 };
 

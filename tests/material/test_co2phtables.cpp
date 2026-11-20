@@ -210,15 +210,13 @@ BOOST_AUTO_TEST_CASE(SaturationDataAgainstCoolProp)
 
     // the single-phase branches meet the saturation data at the edges of the two-phase region
     for (const auto& r : ref) {
-        const double p = std::min(r[0], ph.maxDomePressure());
+        const double p = r[0];
         const Eval pe(p);
         const Scalar hl = ph.saturatedLiquidEnthalpy(pe).value();
         const Scalar hv = ph.saturatedVaporEnthalpy(pe).value();
-        const Scalar eps = 1.0;   // J/kg
-        // the single-phase tables are resampled from the 0.2 MPa pressure columns of the p-h tables, which limits
-        // how well they meet the saturation data near the critical point (0.1% at 7 MPa)
-        BOOST_CHECK_CLOSE(ph.density(pe, Eval(hl - eps)).value(), ph.saturatedLiquidDensity(pe).value(), 0.2);
-        BOOST_CHECK_CLOSE(ph.density(pe, Eval(hv + eps)).value(), ph.saturatedVaporDensity(pe).value(), 0.2);
+        const Scalar eps = 1.0;   // J/kg; the density changes by up to 1e-5 relative over this step
+        BOOST_CHECK_CLOSE(ph.density(pe, Eval(hl - eps)).value(), ph.saturatedLiquidDensity(pe).value(), 2.0e-3);
+        BOOST_CHECK_CLOSE(ph.density(pe, Eval(hv + eps)).value(), ph.saturatedVaporDensity(pe).value(), 2.0e-3);
         BOOST_CHECK_SMALL(ph.temperature(pe, Eval(hl - eps)).value() - ph.saturationTemperature(pe).value(), 1.0e-3);
         BOOST_CHECK_SMALL(ph.temperature(pe, Eval(hv + eps)).value() - ph.saturationTemperature(pe).value(), 1.0e-3);
     }
