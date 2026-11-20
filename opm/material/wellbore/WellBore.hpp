@@ -278,13 +278,17 @@ public:
 
     const std::vector<Perforation>& perforations() const { return perforations_; }
 
+    //! number of marches along the well (producerAt and injectorAt calls) so far, to measure the cost of a solve
+    std::size_t marchCount() const { return marchCount_; }
+
     /*!
      * \brief Producer with the given tubing head pressure.
      *
      * If the well cannot flow (the pressure at the surface of a well without flow is below
-     * the tubing head pressure) the result has flowing = false and no flow.
+     * the tubing head pressure) the result has flowing = false and no flow. bottomPressureHint is an
+     * optional guess of the bottom-hole pressure that saves marches (the result does not depend on it).
      */
-    Result solveProducer(Scalar tubingHeadPressure) const
+    Result solveProducer(Scalar tubingHeadPressure, std::optional<Scalar> bottomPressureHint = std::nullopt) const
     {
         Scalar pHigh = 0.0;
         for (const auto& perf : perforations_) {
@@ -298,6 +302,14 @@ public:
                 return -huge_;   // too low a pressure for a valid state
             }
         };
+
+        // A hint (the solution of a similar problem, for example the previous Newton iteration of a simulator) is
+        // used to bracket the root with a few marches. Anything unexpected falls back to the scan below.
+        if (bottomPressureHint && *bottomPressureHint > Fluid::minPressure() && *bottomPressureHint < pHigh) {
+            if (const auto pb = warmProducer_(f, *bottomPressureHint, pHigh, tubingHeadPressure)) {
+                return producerAt(*pb, true);
+            }
+        }
 
         // Scan down from the pressure at which nothing flows. f is the surface pressure that the
         // well delivers minus the tubing head pressure. With heat loss f is negative at low rates (a cold
@@ -348,7 +360,8 @@ public:
      * the reservoir. The solution with the highest surface pressure is taken. If the perforations take more than
      * the rate even at the lowest surface pressure, the result is that state with rateReached = false.
      */
-    Result solveInjector(Scalar surfaceVolumeRate, Scalar temperature, const Stream& stream) const
+    Result solveInjector(Scalar surfaceVolumeRate, Scalar temperature, const Stream& stream,
+                         std::optional<Scalar> surfacePressureHint = std::nullopt) const
     {
         // the remaining flow at the bottom; not valid if the march leaves the range of the fluid
         const auto remaining = [&](Scalar ps) -> std::optional<Scalar> {
@@ -363,6 +376,16 @@ public:
             const auto v = remaining(ps);
             return v ? *v : huge_;
         };
+
+        // warm start from the hint, see solveProducer()
+        if (surfacePressureHint && *surfacePressureHint > Fluid::minPressure() && *surfacePressureHint < Fluid::maxPressure()) {
+            if (const auto ps = warmInjector_(remaining, *surfacePressureHint)) {
+                const Result r = injectorAt(*ps, surfaceVolumeRate, temperature, stream, true);
+                if (std::abs(r.remainingMassFlow) < 1e-6 * r.massFlow) {
+                    return r;
+                }
+            }
+        }
 
         // Scan the surface pressure upwards. The remaining flow falls through zero where the surface pressure is
         // right; only two neighbouring valid evaluations count as a bracket, and states where the stream does not
@@ -417,6 +440,7 @@ public:
      */
     Result producerAt(Scalar bottomPressure, bool record) const
     {
+        ++marchCount_;
         Result r;
         r.perforationRate.assign(perforations_.size(), 0.0);
         r.perforationEnthalpy.assign(perforations_.size(), 0.0);
@@ -485,6 +509,7 @@ public:
     Result injectorAt(Scalar surfacePressure, Scalar volumeRate, Scalar temperature, const Stream& stream,
                       bool record) const
     {
+        ++marchCount_;
         Result r;
         r.perforationRate.assign(perforations_.size(), 0.0);
         r.perforationEnthalpy.assign(perforations_.size(), 0.0);
@@ -772,6 +797,75 @@ private:
         }
     }
 
+    //! The stable root of the producer from a guess: f(pb) = pressure at the surface - head pressure rises with pb.
+    template <class F>
+    std::optional<Scalar> warmProducer_(const F& f, Scalar guess, Scalar pHigh, Scalar head) const
+    {
+        const Scalar pMin = Fluid::minPressure();
+        Scalar step = 1.0e-5 * guess;
+        Scalar a = guess;       // the end of the bracket that was evaluated last
+        Scalar fa = f(a);
+        const bool above = fa > 0.0;   // the root is below the guess if f is positive there
+        for (int k = 0; k < 14; ++k) {
+            const Scalar b = above ? a - step : std::min(a + step, pHigh);
+            if (b <= pMin) {
+                return std::nullopt;
+            }
+            const Scalar fb = f(b);
+            if (above ? fb <= 0.0 : fb > 0.0) {
+                // the sign changes between a and b: f > 0 at the higher pressure
+                const Scalar lo = above ? b : a, hi = above ? a : b;
+                const Scalar flo = above ? fb : fa, fhi = above ? fa : fb;
+                const Scalar pb = brent_(f, lo, hi, flo, fhi, 1e-10 * pHigh);
+                return std::abs(f(pb)) < 1e-6 * head ? std::optional<Scalar>(pb) : std::nullopt;
+            }
+            if (!above && b >= pHigh) {
+                return std::nullopt;   // f stays non-positive up to the pressure of no flow: nothing flows
+            }
+            a = b;
+            fa = fb;
+            step *= 4.0;
+        }
+        return std::nullopt;
+    }
+
+    //! The root of the remaining flow of an injector near a guess; the remaining flow falls through zero.
+    //! A pressure at which the march is not valid is read as beyond the root in the direction of the search.
+    template <class R>
+    std::optional<Scalar> warmInjector_(const R& remaining, Scalar guess) const
+    {
+        const Scalar pMin = Fluid::minPressure();
+        const Scalar pMax = Fluid::maxPressure();
+        const auto fGuess = remaining(guess);
+        if (!fGuess) {
+            return std::nullopt;
+        }
+        Scalar a = guess;
+        Scalar fa = *fGuess;
+        Scalar step = 1.0e-5 * guess;
+        const bool upwards = fa > 0.0;   // too little taken up: raise the pressure
+        for (int k = 0; k < 14; ++k) {
+            const Scalar b = upwards ? a + step : a - step;
+            if (b <= pMin || b >= pMax) {
+                return std::nullopt;
+            }
+            const auto v = remaining(b);
+            // invalid: too high a pressure when going up (negative remaining flow), too low when going down
+            const Scalar fb = v ? *v : (upwards ? -huge_ : huge_);
+            if (upwards ? fb <= 0.0 : fb > 0.0) {
+                const Scalar lo = upwards ? a : b, hi = upwards ? b : a;
+                const Scalar flo = upwards ? fa : fb, fhi = upwards ? fb : fa;
+                // the remaining flow decreases with the pressure: use its negative so that it increases
+                const auto g = [&](Scalar ps) { const auto w = remaining(ps); return w ? -*w : (ps > guess ? huge_ : -huge_); };
+                return brent_(g, lo, hi, -flo, -fhi, 1e-10 * hi);
+            }
+            a = b;
+            fa = fb;
+            step *= 4.0;
+        }
+        return std::nullopt;
+    }
+
     //! root of f in [a, b] (f(a), f(b) of opposite signs), Brent's method
     template <class F>
     static Scalar brent_(const F& f, Scalar a, Scalar b, Scalar fa, Scalar fb, Scalar tol)
@@ -841,6 +935,7 @@ private:
     std::vector<Perforation> perforations_;
     Options options_;
     Scalar maxStep_{10.0};
+    mutable std::size_t marchCount_{0};
 };
 
 } // namespace Opm

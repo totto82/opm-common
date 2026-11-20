@@ -598,3 +598,73 @@ BOOST_AUTO_TEST_CASE(HotWaterInjectorNeedsASurfacePressureAboveSaturation)
     const auto cold = well.solveInjector(Q, celsius(20.0), false);
     BOOST_CHECK(!cold.rateReached);
 }
+
+BOOST_AUTO_TEST_CASE(WarmStartedRootSearches)
+{
+    // a hint saves marches and never changes the result
+    const Scalar H = 1500.0, pRes = 150 * bar;
+    const Scalar hRes = Raw::initialEnthalpy(pRes, celsius(300.0), 0.0);
+    const std::vector<Perf> perf = {Perf{H, pRes, 2e-6, hRes, 0.0}};
+    const Well well(Geometry::vertical(H, 0.2), perf);
+    const Scalar thp = 55 * bar;
+
+    const auto marches = [&](const Well& w, auto&& solve) {
+        const auto before = w.marchCount();
+        auto r = solve();
+        return std::pair{std::move(r), w.marchCount() - before};
+    };
+    const auto [cold, nCold] = marches(well, [&] { return well.solveProducer(thp); });
+    std::cout << "producer, cold search: " << nCold << " marches\n";
+    for (const Scalar factor : {1.0, 1.0 + 1e-4, 1.0 - 1e-4, 1.0 + 2e-3, 1.0 - 2e-3, 1.02, 0.98, 0.9, 1.05}) {
+        const auto [warm, n] = marches(well, [&] { return well.solveProducer(thp, cold.bottomHolePressure * factor); });
+        std::cout << "  hint x" << factor << ": " << n << " marches\n";
+        BOOST_CHECK_CLOSE(warm.bottomHolePressure, cold.bottomHolePressure, 1e-7);
+        BOOST_CHECK_CLOSE(warm.massFlow, cold.massFlow, 1e-6);
+        if (std::abs(factor - 1.0) <= 2e-3) {
+            BOOST_CHECK_LE(n, nCold / 2);
+        }
+    }
+    // a hint outside the pressures of the well, or a nonsense one, is ignored
+    for (const Scalar hint : {1.0, 1e3, 1e9, 0.0}) {
+        const auto warm = well.solveProducer(thp, hint);
+        BOOST_CHECK_CLOSE(warm.bottomHolePressure, cold.bottomHolePressure, 1e-7);
+    }
+
+    // an injector
+    const Well injector(Geometry::vertical(1000.0, 0.15), {Perf{600.0, 150 * bar, 0, 0, 1.0e-8}, Perf{1000.0, 152 * bar, 0, 0, 1.0e-8}});
+    const auto [coldI, nColdI] = marches(injector, [&] { return injector.solveInjector(0.01, celsius(20.0), false); });
+    std::cout << "injector, cold search: " << nColdI << " marches\n";
+    for (const Scalar factor : {1.0, 1.0 + 1e-4, 1.0 - 1e-4, 1.0 + 2e-3, 1.0 - 2e-3, 1.1, 0.9, 3.0, 0.01}) {
+        const auto [warm, n] = marches(injector, [&] { return injector.solveInjector(0.01, celsius(20.0), false, coldI.surfacePressure * factor); });
+        std::cout << "  hint x" << factor << ": " << n << " marches\n";
+        BOOST_CHECK_CLOSE(warm.surfacePressure, coldI.surfacePressure, 1e-6);
+        BOOST_CHECK_CLOSE(warm.massFlow, coldI.massFlow, 1e-8);
+        // 3 and 0.01 times the pressure are outside what the fluid can do: the full search takes over
+        if (factor == 3.0 || factor == 0.01 || factor == 1.1) {
+            continue;   // 1.1: the bottom hole would be above the pressure range of the tabulated steam
+        }
+        BOOST_CHECK_LE(n, nColdI / 10);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(WarmStartWithTwoRoots)
+{
+    // with heat loss a producer has two operating points; a hint in the region of no flow or near the unstable
+    // one must still give the stable solution of the cold search
+    const Scalar H = 1500.0, pRes = 150 * bar;
+    const Scalar hRes = Raw::initialEnthalpy(pRes, celsius(300.0), 0.0);
+    Options opt;
+    opt.heatLoss.coefficient = 0.5;
+    opt.heatLoss.surfaceTemperature = celsius(15.0);
+    opt.heatLoss.gradient = 0.03;
+    const Well well(Geometry::vertical(H, 0.2), {Perf{H, pRes, 2e-6, hRes, 0.0}}, opt);
+    const auto cold = well.solveProducer(45 * bar);
+    BOOST_REQUIRE(cold.flowing);
+    for (const Scalar hint : {0.9999 * pRes, 0.999 * pRes, 0.99 * pRes, 0.95 * pRes, cold.bottomHolePressure, 0.9 * cold.bottomHolePressure}) {
+        const auto warm = well.solveProducer(45 * bar, hint);
+        BOOST_CHECK_CLOSE(warm.bottomHolePressure, cold.bottomHolePressure, 1e-6);
+        BOOST_CHECK_CLOSE(warm.massFlow, cold.massFlow, 1e-5);
+    }
+    // a dead well stays dead
+    BOOST_CHECK(!well.solveProducer(120 * bar, 0.97 * pRes).flowing);
+}
