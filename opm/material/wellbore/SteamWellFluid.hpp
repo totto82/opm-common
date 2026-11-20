@@ -110,14 +110,29 @@ public:
     static Scalar phaseChangeMargin(Scalar p, Scalar h, int boundary)
     { return h - (boundary == 0 ? Flash::saturatedLiquidEnthalpy(p) : Flash::saturatedVaporEnthalpy(p)); }
 
+    /*!
+     * Enthalpy of the injected stream: liquid water or steam at temperature T and pressure p. Liquid water
+     * above the saturation temperature and steam below it do not exist at p: Throws std::invalid_argument
+     * (the stream is not clipped to the saturation temperature as for the SOURCE keyword, because a wellbore
+     * solution with a different temperature than specified would be wrong).
+     */
     static Scalar injectionEnthalpy(Scalar p, Scalar T, bool vapour)
-    { return Provider::injectionEnthalpy(vapour ? gasPhaseIdx : waterPhaseIdx, p, T); }
+    {
+        const Scalar Tsat = Flash::saturationTemperature(p);
+        constexpr Scalar tolerance = 1.0e-6;   // K
+        if ((!vapour && T > Tsat + tolerance) || (vapour && T < Tsat - tolerance)) {
+            throw std::invalid_argument(std::string(vapour ? "steam" : "liquid water") + " at " + std::to_string(T) +
+                                        " K does not exist at " + std::to_string(p) + " Pa (saturation temperature " +
+                                        std::to_string(Tsat) + " K)");
+        }
+        return Provider::injectionEnthalpy(vapour ? gasPhaseIdx : waterPhaseIdx, p, T);
+    }
 
     static Composition injectionComposition(bool) { return {1.0}; }
 
     //! water at rest at temperature T: liquid (at the saturation temperature at most)
     static Scalar equilibriumEnthalpy(Scalar p, Scalar T, const Composition&)
-    { return injectionEnthalpy(p, T, false); }
+    { return Provider::injectionEnthalpy(waterPhaseIdx, p, T); }
 
     static Scalar phaseChangeMargin(Scalar p, Scalar h, const Composition&, int boundary)
     { return phaseChangeMargin(p, h, boundary); }

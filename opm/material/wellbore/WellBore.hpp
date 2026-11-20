@@ -364,22 +364,24 @@ public:
             return v ? *v : huge_;
         };
 
+        // Scan the surface pressure upwards. The remaining flow falls through zero where the surface pressure is
+        // right; only two neighbouring valid evaluations count as a bracket, and states where the stream does not
+        // exist (for example liquid water above its saturation temperature) are invalid.
+        const Scalar pMax = Fluid::maxPressure();
         Scalar prev = Fluid::minPressure() * 1.05;
         auto fPrev = remaining(prev);
-        if (fPrev && *fPrev <= 0.0) {
-            // the weight of the fluid column alone injects more than the rate, there is no choke in the model
-            Result r = injectorAt(prev, surfaceVolumeRate, temperature, stream, true);
-            r.rateReached = false;
-            return r;
+        std::optional<std::pair<Scalar, Scalar>> firstValid;
+        if (fPrev) {
+            firstValid = std::pair{prev, *fPrev};
         }
-        const Scalar pMax = Fluid::maxPressure();
-        // the remaining flow falls through zero where the surface pressure is right; only two
-        // neighbouring valid evaluations count as a bracket
         bool found = false;
         Scalar lower = prev, upper = prev, fLower = 0.0, fUpper = 0.0;
         while (prev < pMax) {
             const Scalar ps = std::min(pMax, prev * 1.02);
             const auto fv = remaining(ps);
+            if (fv && !firstValid) {
+                firstValid = std::pair{ps, *fv};
+            }
             if (fPrev && fv && *fPrev > 0.0 && *fv <= 0.0) {
                 found = true;
                 lower = prev;
@@ -391,6 +393,13 @@ public:
             fPrev = fv;
         }
         if (!found) {
+            if (firstValid && firstValid->second <= 0.0) {
+                // the weight of the fluid column alone injects more than the rate, there is no choke in the model:
+                // the state at the lowest surface pressure at which the stream exists
+                Result r = injectorAt(firstValid->first, surfaceVolumeRate, temperature, stream, true);
+                r.rateReached = false;
+                return r;
+            }
             throw std::runtime_error("WellBore: the injection rate cannot be taken up below the maximum pressure");
         }
         // f decreases through zero: use the negated function so that brent_ sees an increasing one

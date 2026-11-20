@@ -25,6 +25,7 @@
 
 #include <opm/material/constraintsolvers/SteamPressureEnthalpyProvider.hpp>
 #include <opm/material/constraintsolvers/TabulatedSteamPressureEnthalpyProvider.hpp>
+#include <opm/material/components/H2O.hpp>
 #include <opm/material/constraintsolvers/WaterPHFlash.hpp>
 #include <opm/material/wellbore/SteamWellFluid.hpp>
 #include <opm/material/wellbore/WellBore.hpp>
@@ -288,7 +289,7 @@ BOOST_AUTO_TEST_CASE(InjectorWithTooMuchHeadSaysSo)
     const Well well(Geometry::vertical(H, 0.15), {Perf{H, 80 * bar, 0, 0, 1.0e-8}});
     const auto r = well.solveInjector(0.01, celsius(20.0), false);
     BOOST_CHECK(!r.rateReached);
-    BOOST_CHECK_LT(r.surfacePressure, 1e3);                      // the lowest surface pressure
+    BOOST_CHECK_LT(r.surfacePressure, 5e3);                      // the lowest pressure at which liquid water of 20 C exists (2.3 kPa)
     BOOST_CHECK_GT(r.perforationRate[0], r.massFlow);              // it takes more than the rate
     BOOST_CHECK_LT(r.remainingMassFlow, 0.0);
     // a well that can hold the rate reaches it
@@ -576,4 +577,24 @@ BOOST_AUTO_TEST_CASE(ProducerNearTheFlowThreshold)
     }
     BOOST_CHECK_GT(flowing, 5);
     BOOST_CHECK_LT(flowing, 24);
+}
+
+BOOST_AUTO_TEST_CASE(HotWaterInjectorNeedsASurfacePressureAboveSaturation)
+{
+    // A column of cold water (about 147 bar over 1500 m) is heavier than the 140 bar of the reservoir, so cold water
+    // runs in by gravity. Water at 150 C is lighter and can only exist as a liquid above 4.76 bar: the solution is
+    // a surface pressure above the saturation pressure, not the (invalid) vacuum state.
+    const Scalar H = 1500.0, pRes = 140 * bar;
+    const Well well(Geometry::vertical(H, 0.2), {Perf{H, pRes, 0, 0, 7.0e-8}});
+    const Scalar Q = 0.0035;   // m3/s
+    const auto hot = well.solveInjector(Q, celsius(150.0), false);
+    BOOST_REQUIRE(hot.rateReached);
+    std::cout << "150 C injector: surface pressure " << hot.surfacePressure / bar << " bar, BHP "
+              << hot.bottomHolePressure / bar << " bar\n";
+    BOOST_CHECK_GT(hot.surfacePressure, Opm::H2O<Scalar>::vaporPressure(celsius(150.0)));
+    BOOST_CHECK_CLOSE(hot.surfaceTemperature, celsius(150.0), 1e-6);
+    BOOST_CHECK_CLOSE(hot.perforationRate[0], hot.massFlow, 1e-6);
+    BOOST_CHECK_GT(hot.bottomHolePressure, pRes);
+    const auto cold = well.solveInjector(Q, celsius(20.0), false);
+    BOOST_CHECK(!cold.rateReached);
 }
