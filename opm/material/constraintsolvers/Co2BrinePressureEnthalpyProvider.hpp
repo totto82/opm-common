@@ -155,6 +155,97 @@ public:
     }
 
     /*!
+     * \brief The state with both phases for the pressure p, the mixture enthalpy h and the overall CO2 mass fraction Z.
+     *
+     * The phases are in equilibrium at the temperature T of the state, so that their compositions X and Y, the
+     * densities and the enthalpies depend on (p, u) only, with u the enthalpy of the CO2 component (as in solve()),
+     * and the aqueous saturation that gives Z is explicit,
+     *   Sw / (1 - Sw) = rho_n (1 - Y - Z) / (rho_w (Z - X)),
+     * with rho_n the density of the CO2-rich phase (volume weighted liquid and gas CO2). The mixture enthalpy is then
+     * a smooth, increasing function of u alone, solved by a safeguarded secant iteration in the temperature range:
+     * a few evaluations of the states, without the inner solve of solve().
+     * \return false if there is no state with both phases (X < Z < 1 - Y fails) in the temperature range of
+     *         the model; Sw and state are then undefined.
+     */
+    static bool bothPhasesFromComposition(Scalar p, Scalar h, Scalar Z, Scalar& Sw, State<Scalar>& state)
+    {
+        checkPressure_(p);
+        const Scalar uLow = limits_().uLow.eval(p);
+        const Scalar uHigh = limits_().uHigh.eval(p);
+        // the saturations and the temperature of the result are as accurate as this residual: no polishing step
+        const Scalar tolerance = 1.0e-11 * std::max(1.0, std::abs(h));
+
+        // aqueous saturation of the equilibrium state at (p, u) that has the overall CO2 mass fraction Z
+        const auto saturation = [&](Scalar u, Scalar& X, Scalar& Y) {
+            const auto c = C::solve(p, u);
+            Eval1 Xe, Ye;
+            FS::equilibriumMassFractions(Eval1(c.temperature), Eval1(p), Xe, Ye);
+            X = Xe.value();
+            Y = Ye.value();
+            const Scalar rhoW = FS::aqueousDensity(Eval1(c.temperature), Eval1(p), Eval1(X)).value();
+            const Scalar rhoN = c.liquidVolumeFraction * c.densityLiquid
+                + (1.0 - c.liquidVolumeFraction) * c.densityVapor;
+            const Scalar num = rhoN * (1.0 - Y - Z);
+            const Scalar den = rhoW * (Z - X);
+            if (!(num > 0.0)) {
+                return Scalar(0.0);   // only the CO2-rich phase
+            }
+            if (!(den > 0.0)) {
+                return Scalar(1.0);   // only the aqueous phase
+            }
+            return num / (num + den);
+        };
+        const auto residual = [&](Scalar u, Scalar& sw) {
+            Scalar X, Y;
+            sw = saturation(u, X, Y);
+            return mixtureEnthalpy_(co2State_(p, u, sw, bothPhases)) - h;
+        };
+
+        Scalar sw;
+        Scalar flo = residual(uLow, sw);
+        Scalar fhi = residual(uHigh, sw);
+        if (!(flo <= 0.0 && fhi >= 0.0)) {
+            return false;   // the enthalpy is outside the temperature range with these saturations
+        }
+        Scalar lo = uLow, hi = uHigh;
+        const Scalar T0 = std::clamp(288.71 + h / 3.0e3, minTemperature() + 1.0, maxTemperature() - 1.0);
+        Scalar u = uLow + (T0 - minTemperature()) / (maxTemperature() - minTemperature()) * (uHigh - uLow);
+        Scalar uPrev = lo, fPrev = flo;   // the last two points of the secant iteration
+        Scalar fu = 0.0;
+        bool converged = false;
+        for (int it = 0; it < 60; ++it) {
+            fu = residual(u, sw);
+            if (std::abs(fu) < tolerance) {
+                converged = true;
+                break;
+            }
+            if (it > 0 && std::abs(u - uPrev) < 1.0e-14 * std::abs(u) && std::abs(fu) < 1.0e-8 * std::max(1.0, std::abs(h))) {
+                converged = true;   // the iteration cannot do better than the noise of the tables
+                break;
+            }
+            (fu > 0.0 ? hi : lo) = u;
+            Scalar next = std::abs(fu - fPrev) > 0.0 ? u - fu * (u - uPrev) / (fu - fPrev) : 0.5 * (lo + hi);
+            if (!(next > lo && next < hi) || !std::isfinite(next)) {
+                next = 0.5 * (lo + hi);
+            }
+            uPrev = u;
+            fPrev = fu;
+            u = next;
+        }
+        if (!converged) {
+            return false;
+        }
+        // the root has to be a state with both phases, not one with a saturation clamped to 0 or 1
+        constexpr Scalar eps = 1.0e-12;
+        if (!(sw > eps && sw < 1.0 - eps)) {
+            return false;
+        }
+        Sw = sw;
+        state = co2State_(p, u, sw, bothPhases);
+        return true;
+    }
+
+    /*!
      * \brief Mixture enthalpy [J/kg] of a state given by p, the enthalpy u of the CO2 component of the
      *        CO2-rich phase and s (only for the meanings with a CO2-rich phase).
      */

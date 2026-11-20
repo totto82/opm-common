@@ -32,8 +32,11 @@
  * state that holds the composition:
  *  1. aqueous only, s = Z, if Z is at most the solubility at the temperature of that state,
  *  2. CO2 only, s = 1 - Z, if the brine content 1 - Z is at most the saturated value,
- *  3. otherwise both phases, the aqueous saturation from a Newton iteration on the overall CO2 mass
- *     fraction (the derivative wrt the saturation comes from the AD of the provider).
+ *  3. otherwise both phases: for a given temperature (the enthalpy u of the CO2 component) the compositions, densities
+ *     and enthalpies of the equilibrium phases are fixed and the aqueous saturation that gives Z is explicit, so that the
+ *     state is a secant iteration on one scalar (Co2BrinePressureEnthalpyProvider::bothPhasesFromComposition(), about
+ *     30 us). The iteration on the aqueous saturation of the provider is the fallback.
+ * The regimes are tried in the order of the last result, since a well is marched through states that are close to each other.
  *
  * The wellbore model sees two flowing "phases": the aqueous phase (its "liquid") and the CO2-rich phase
  * (its "vapour"), which is liquid CO2, gas CO2 or both. The CO2-rich phase has the density of a homogeneous
@@ -128,30 +131,51 @@ public:
             Y = Ye.value();
         };
 
-        // 1. aqueous only
-        try {
-            auto st = Provider::template solve<Scalar>(p, h, Z, Provider::aqueousOnly);
-            Scalar X, Y;
-            equilibrium(st.temperature(), X, Y);
-            if (Z <= X * (1.0 + 1e-12)) {
-                return {Provider::aqueousOnly, Z, std::move(st)};
+        // The three regimes are tried in the order of the last result (a well is marched through states that are
+        // close to each other): at most one of them holds the state.
+        static thread_local int last = Provider::bothPhases;
+        std::array<int, 3> order = {Provider::bothPhases, Provider::aqueousOnly, Provider::co2Only};
+        std::swap(order[0], order[last == Provider::bothPhases ? 0 : (last == Provider::aqueousOnly ? 1 : 2)]);
+        for (const int meaning : order) {
+            if (meaning == Provider::aqueousOnly) {
+                try {
+                    auto st = Provider::template solve<Scalar>(p, h, Z, Provider::aqueousOnly);
+                    Scalar X, Y;
+                    equilibrium(st.temperature(), X, Y);
+                    if (Z <= X * (1.0 + 1e-12)) {
+                        last = meaning;
+                        return {Provider::aqueousOnly, Z, std::move(st)};
+                    }
+                }
+                catch (const NumericalProblem&) {
+                }
+            }
+            else if (meaning == Provider::co2Only) {
+                try {
+                    auto st = Provider::template solve<Scalar>(p, h, 1.0 - Z, Provider::co2Only);
+                    Scalar X, Y;
+                    equilibrium(st.temperature(), X, Y);
+                    if (1.0 - Z <= Y * (1.0 + 1e-12)) {
+                        last = meaning;
+                        return {Provider::co2Only, 1.0 - Z, std::move(st)};
+                    }
+                }
+                catch (const NumericalProblem&) {
+                }
+            }
+            else {
+                Scalar Sw;
+                ProviderState<Scalar> st;
+                if (Provider::bothPhasesFromComposition(p, h, Z, Sw, st)) {
+                    last = meaning;
+                    return {Provider::bothPhases, Sw, std::move(st)};
+                }
             }
         }
-        catch (const NumericalProblem&) {
-        }
-        // 2. CO2 only
-        try {
-            auto st = Provider::template solve<Scalar>(p, h, 1.0 - Z, Provider::co2Only);
-            Scalar X, Y;
-            equilibrium(st.temperature(), X, Y);
-            if (1.0 - Z <= Y * (1.0 + 1e-12)) {
-                return {Provider::co2Only, 1.0 - Z, std::move(st)};
-            }
-        }
-        catch (const NumericalProblem&) {
-        }
-        // 3. both phases
-        return bothPhasesFlash_(p, h, Z);
+        // nothing found by the regimes above: the iteration on the aqueous saturation of the provider
+        auto result = bothPhasesFlash_(p, h, Z);
+        last = result.meaning;
+        return result;
     }
 
     static State state(Scalar p, Scalar h, const Composition& z)

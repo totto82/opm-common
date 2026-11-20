@@ -423,3 +423,69 @@ BOOST_AUTO_TEST_CASE(WarmStartedSolvesOfCo2Wells)
     BOOST_CHECK_CLOSE(warmI.massFlow, coldI.massFlow, 1e-8);
     BOOST_CHECK_LE(mWarm, mCold / 10);
 }
+
+BOOST_AUTO_TEST_CASE(FlashFromTheOverallCompositionOverTheRange)
+{
+    // states with both phases over the pressures, temperatures and saturations of the model (and CO2 in its
+    // two-phase region), turned into their overall composition and back
+    const auto& tables = Opm::CO2PHTables::instance();
+    int count = 0, dome = 0;
+    Scalar maxS = 0.0, maxT = 0.0, maxRho = 0.0;
+    const auto check = [&](Scalar p, Scalar h, Scalar sw, int meaning) {
+        const auto st = Provider::solve<Scalar>(p, h, sw, meaning);
+        Scalar co2 = 0.0, total = 0.0;
+        for (unsigned a = 0; a < 3; ++a) {
+            co2 += st.saturation(a) * st.density(a) * st.massFraction(a, FS::CO2Idx);
+            total += st.saturation(a) * st.density(a);
+        }
+        const Scalar Z = co2 / total;
+        const auto f = Fluid::flash(p, h, {Z, 1.0 - Z});
+        BOOST_REQUIRE_EQUAL(f.meaning, meaning);
+        maxS = std::max(maxS, std::abs(f.s - sw));
+        maxT = std::max(maxT, std::abs(f.state.temperature() - st.temperature()));
+        for (unsigned a = 0; a < 3; ++a) {
+            maxRho = std::max(maxRho, std::abs(f.state.density(a) / st.density(a) - 1.0));
+        }
+        ++count;
+    };
+    for (const Scalar p : {20.0, 45.0, 60.0, 80.0, 120.0, 200.0, 500.0}) {
+        for (const Scalar T : {285.0, 300.0, 320.0, 350.0, 390.0}) {
+            for (const Scalar Sw : {0.02, 0.2, 0.5, 0.8, 0.98}) {
+                Scalar h, s;
+                int meaning;
+                try {
+                    Provider::initialVariables(p * bar, T, Sw, 0.0, 0.0, h, s, meaning);
+                }
+                catch (const std::exception&) {
+                    continue;   // CO2 at the saturation temperature or outside the tables
+                }
+                check(p * bar, h, s, meaning);
+            }
+        }
+    }
+    // CO2 in its two-phase region: the enthalpy of the CO2 component between those of the saturated phases
+    for (const Scalar p : {42.0, 45.0, 50.0, 55.0, 60.0, 65.0, 70.0}) {
+        const Scalar pp = p * bar;
+        const Scalar hl = tables.saturatedLiquidEnthalpy(Eval1(pp)).value();
+        const Scalar hv = tables.saturatedVaporEnthalpy(Eval1(pp)).value();
+        for (const Scalar q : {0.1, 0.5, 0.9}) {
+            for (const Scalar Sw : {0.1, 0.5, 0.9}) {
+                const Scalar u = hl + q * (hv - hl);
+                const Scalar h = Provider::mixtureEnthalpy<Scalar>(pp, u, Sw, Provider::bothPhases);
+                try {
+                    check(pp, h, Sw, Provider::bothPhases);
+                    ++dome;
+                }
+                catch (const std::exception&) {
+                }
+            }
+        }
+    }
+    std::cout << count << " states (" << dome << " in the CO2 dome): max |dSw| " << maxS << ", max |dT| " << maxT
+              << " K, max relative density difference " << maxRho << "\n";
+    BOOST_CHECK_GT(count, 90);
+    BOOST_CHECK_GT(dome, 20);
+    BOOST_CHECK_SMALL(maxS, 1e-8);
+    BOOST_CHECK_SMALL(maxT, 1e-6);
+    BOOST_CHECK_SMALL(maxRho, 1e-7);
+}
