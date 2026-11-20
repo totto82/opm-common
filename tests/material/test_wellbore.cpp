@@ -287,7 +287,10 @@ BOOST_AUTO_TEST_CASE(InjectorWithTooMuchHeadSaysSo)
     // 98 bar of water column against a 80 bar reservoir: gravity alone injects more than the rate (no choke)
     const Scalar H = 1000.0;
     const Well well(Geometry::vertical(H, 0.15), {Perf{H, 80 * bar, 0, 0, 1.0e-8}});
+    const auto before = well.marchCount();
     const auto r = well.solveInjector(0.01, celsius(20.0), false);
+    // the scan stops once the remaining flow has been falling for a long stretch: far fewer marches than up to the maximum pressure
+    BOOST_CHECK_LT(well.marchCount() - before, 120u);
     BOOST_CHECK(!r.rateReached);
     BOOST_CHECK_LT(r.surfacePressure, 5e3);                      // the lowest pressure at which liquid water of 20 C exists (2.3 kPa)
     BOOST_CHECK_GT(r.perforationRate[0], r.massFlow);              // it takes more than the rate

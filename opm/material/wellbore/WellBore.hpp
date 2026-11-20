@@ -399,11 +399,19 @@ public:
         }
         bool found = false;
         Scalar lower = prev, upper = prev, fLower = 0.0, fUpper = 0.0;
+        // Without a root so far, a remaining flow that has fallen steadily over this many steps (a factor of 1.02^25
+        // = 1.6 in the pressure) is the gravity-driven injector: the scan stops instead of marching to the maximum pressure.
+        constexpr int stepsOfDecline = 25;
+        int falling = 0;
         while (prev < pMax) {
             const Scalar ps = std::min(pMax, prev * 1.02);
             const auto fv = remaining(ps);
             if (fv && !firstValid) {
                 firstValid = std::pair{ps, *fv};
+            }
+            falling = (!found && fPrev && fv && *fv <= 0.0 && *fv < *fPrev) ? falling + 1 : 0;
+            if (falling >= stepsOfDecline) {
+                break;
             }
             if (fPrev && fv && *fPrev > 0.0 && *fv <= 0.0) {
                 found = true;
