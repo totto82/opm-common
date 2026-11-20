@@ -89,7 +89,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -183,6 +185,8 @@ struct WellBoreResult
     std::vector<Scalar> perforationRate;
     //! per perforation: enthalpy of the fluid that crosses it [J/kg]
     std::vector<Scalar> perforationEnthalpy;
+    //! per perforation: pressure of the fluid in the well at the perforation [Pa]
+    std::vector<Scalar> perforationPressure;
     //! the profile from the surface down (substeps included)
     std::vector<WellBoreProfilePoint<Scalar>> profile;
     //! where the fluid first changes phase region in the direction of the flow (flashing in a
@@ -226,6 +230,7 @@ public:
         if (perforations_.empty()) {
             throw std::invalid_argument("WellBore: no perforations");
         }
+        geometry_ = geometry;
         maxStep_ = geometry.maxStepLength;
         const Scalar mdLast = geometry.points.back().md;
         Scalar mdDeepest = 0.0;
@@ -279,7 +284,7 @@ public:
     const std::vector<Perforation>& perforations() const { return perforations_; }
 
     //! number of marches along the well (producerAt and injectorAt calls) so far, to measure the cost of a solve
-    std::size_t marchCount() const { return marchCount_; }
+    std::size_t marchCount() const { return *marchCount_; }
 
     /*!
      * \brief Producer with the given tubing head pressure.
@@ -338,7 +343,12 @@ public:
             }
         }
         if (!seenPositive) {
-            return producerAt(pHigh, true);   // dead well
+            // dead well: the pressure cannot be delivered, whatever a shallower perforation would still let in
+            Result r = producerAt(pHigh, true);
+            r.flowing = false;
+            r.massFlow = 0.0;
+            std::fill(r.perforationRate.begin(), r.perforationRate.end(), Scalar(0));
+            return r;
         }
         if (!found) {
             throw std::runtime_error("WellBore: no producer solution above the minimum pressure");
@@ -443,15 +453,141 @@ public:
         return r;
     }
 
+    //! A change of one descriptor of a perforation, for the sensitivities of the solution
+    struct Perturbation
+    {
+        std::size_t perforation{0};
+        std::function<void(Perforation&)> apply;   //!< changes the perforation by `size` in some variable
+        Scalar size{1.0};                          //!< the size of that change
+    };
+
+    //! The same well with other perforations (the path and the options are kept)
+    WellBore withPerforations(std::vector<Perforation> perforations) const
+    {
+        WellBore other(geometry_, std::move(perforations), options_);
+        other.marchCount_ = marchCount_;
+        return other;
+    }
+
+    /*!
+     * \brief Sensitivities of the pressure of the fluid at the perforations of a producer to descriptors of the perforations.
+     *
+     * \param base the result of solveProducer(thp) (with the profile)
+     * The solution is the pressure pb at the bottom with p_top(pb; d) = thp. With the implicit function theorem
+     *   dpb/dd = - (dp_top/dd) / (dp_top/dpb),
+     * so that the sensitivities cost one march for dp_top/dpb and one per perturbation, instead of a solution of the
+     * well for every perturbation. The pressure at a perforation i is a function of pb and d, and
+     *   dp_i/dd = (partial p_i / partial d) + (partial p_i / partial pb) dpb/dd.
+     * \return result[k][i]: derivative of the pressure at perforation i wrt perturbation k; nothing if the well does not flow
+     *         or the derivative of the surface pressure wrt pb is too small to be trusted (the caller solves the perturbed wells).
+     */
+    std::optional<std::vector<std::vector<Scalar>>> producerSensitivities(const Result& base,
+                                                                         const std::vector<Perturbation>& perturbations) const
+    {
+        if (!base.flowing || base.perforationPressure.size() != perforations_.size()) {
+            return std::nullopt;
+        }
+        const Scalar pb = base.bottomHolePressure;
+        const Scalar dpb = 1.0e-6 * pb;
+        Result up;
+        try {
+            up = producerAt(pb + dpb, false);
+        }
+        catch (const std::exception&) {
+            return std::nullopt;
+        }
+        const Scalar kTop = (up.surfacePressure - base.surfacePressure) / dpb;   // dp_top / dpb
+        if (!(kTop > 1.0e-3)) {
+            return std::nullopt;
+        }
+        std::vector<Scalar> dNodeDpb(perforations_.size());
+        for (std::size_t i = 0; i < perforations_.size(); ++i) {
+            dNodeDpb[i] = (up.perforationPressure[i] - base.perforationPressure[i]) / dpb;
+        }
+        std::vector<std::vector<Scalar>> result;
+        for (const auto& pert : perturbations) {
+            auto perforations = perforations_;
+            pert.apply(perforations[pert.perforation]);
+            Result r;
+            try {
+                r = withPerforations(std::move(perforations)).producerAt(pb, false);
+            }
+            catch (const std::exception&) {
+                return std::nullopt;
+            }
+            const Scalar dTopDd = (r.surfacePressure - base.surfacePressure) / pert.size;
+            const Scalar dpbDd = -dTopDd / kTop;
+            std::vector<Scalar> row(perforations_.size());
+            for (std::size_t i = 0; i < perforations_.size(); ++i) {
+                row[i] = (r.perforationPressure[i] - base.perforationPressure[i]) / pert.size + dNodeDpb[i] * dpbDd;
+            }
+            result.push_back(std::move(row));
+        }
+        return result;
+    }
+
+    /*!
+     * \brief Sensitivities of the pressure of the fluid at the perforations of an injector, as producerSensitivities().
+     *
+     * The solution is the surface pressure ps at which the perforations take up the rate, remaining(ps; d) = 0.
+     * \param base the result of solveInjector(...) with rateReached
+     */
+    std::optional<std::vector<std::vector<Scalar>>> injectorSensitivities(const Result& base, Scalar volumeRate,
+                                                                         Scalar temperature, const Stream& stream,
+                                                                         const std::vector<Perturbation>& perturbations) const
+    {
+        if (!base.flowing || !base.rateReached || base.perforationPressure.size() != perforations_.size()) {
+            return std::nullopt;
+        }
+        const Scalar ps = base.surfacePressure;
+        const Scalar dps = 1.0e-6 * ps;
+        Result up;
+        try {
+            up = injectorAt(ps + dps, volumeRate, temperature, stream, false);
+        }
+        catch (const std::exception&) {
+            return std::nullopt;
+        }
+        const Scalar kRemaining = (up.remainingMassFlow - base.remainingMassFlow) / dps;   // d remaining / d ps
+        if (!(kRemaining < -1.0e-9)) {
+            return std::nullopt;
+        }
+        std::vector<Scalar> dNodeDps(perforations_.size());
+        for (std::size_t i = 0; i < perforations_.size(); ++i) {
+            dNodeDps[i] = (up.perforationPressure[i] - base.perforationPressure[i]) / dps;
+        }
+        std::vector<std::vector<Scalar>> result;
+        for (const auto& pert : perturbations) {
+            auto perforations = perforations_;
+            pert.apply(perforations[pert.perforation]);
+            Result r;
+            try {
+                r = withPerforations(std::move(perforations)).injectorAt(ps, volumeRate, temperature, stream, false);
+            }
+            catch (const std::exception&) {
+                return std::nullopt;
+            }
+            const Scalar dRemainingDd = (r.remainingMassFlow - base.remainingMassFlow) / pert.size;
+            const Scalar dpsDd = -dRemainingDd / kRemaining;
+            std::vector<Scalar> row(perforations_.size());
+            for (std::size_t i = 0; i < perforations_.size(); ++i) {
+                row[i] = (r.perforationPressure[i] - base.perforationPressure[i]) / pert.size + dNodeDps[i] * dpsDd;
+            }
+            result.push_back(std::move(row));
+        }
+        return result;
+    }
+
     /*!
      * \brief March up from the bottom with the given pressure at the deepest perforation.
      */
     Result producerAt(Scalar bottomPressure, bool record) const
     {
-        ++marchCount_;
+        ++*marchCount_;
         Result r;
         r.perforationRate.assign(perforations_.size(), 0.0);
         r.perforationEnthalpy.assign(perforations_.size(), 0.0);
+        r.perforationPressure.assign(perforations_.size(), 0.0);
         std::vector<ProfilePoint> prof;
 
         Scalar p = bottomPressure;
@@ -489,6 +625,7 @@ public:
                 }
                 r.perforationRate[node.perforation] = m;
                 r.perforationEnthalpy[node.perforation] = perf.inflowEnthalpy;
+                r.perforationPressure[node.perforation] = p;
             }
             if (record) {
                 Scalar sinTheta, direction;
@@ -517,10 +654,11 @@ public:
     Result injectorAt(Scalar surfacePressure, Scalar volumeRate, Scalar temperature, const Stream& stream,
                       bool record) const
     {
-        ++marchCount_;
+        ++*marchCount_;
         Result r;
         r.perforationRate.assign(perforations_.size(), 0.0);
         r.perforationEnthalpy.assign(perforations_.size(), 0.0);
+        r.perforationPressure.assign(perforations_.size(), 0.0);
         std::vector<ProfilePoint> prof;
 
         Scalar p = surfacePressure;
@@ -552,6 +690,7 @@ public:
                 const Scalar out = perf.injectivity * s.density * std::max(0.0, p - perf.pressure);
                 r.perforationRate[node.perforation] = out;
                 r.perforationEnthalpy[node.perforation] = h;
+                r.perforationPressure[node.perforation] = p;
                 mdot -= out;
                 if (mdot <= 0.0 && k + 1 < nodes_.size()) {
                     break;   // everything is gone before the bottom: the pressure is too high
@@ -997,9 +1136,11 @@ private:
 
     std::vector<Node> nodes_;
     std::vector<Perforation> perforations_;
+    Geometry geometry_;
     Options options_;
     Scalar maxStep_{10.0};
-    mutable std::size_t marchCount_{0};
+    //! shared with the wells made by withPerforations(), so that the cost of the sensitivities is counted
+    std::shared_ptr<std::size_t> marchCount_{std::make_shared<std::size_t>(0)};
 };
 
 } // namespace Opm

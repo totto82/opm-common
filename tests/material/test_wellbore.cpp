@@ -671,3 +671,115 @@ BOOST_AUTO_TEST_CASE(WarmStartWithTwoRoots)
     // a dead well stays dead
     BOOST_CHECK(!well.solveProducer(120 * bar, 0.97 * pRes).flowing);
 }
+
+BOOST_AUTO_TEST_CASE(SensitivitiesFromTheImplicitFunctionTheorem)
+{
+    // the derivative of the pressure of the fluid at the perforations wrt the descriptors of the perforations, from one
+    // march per descriptor, against finite differences of the fully solved well
+    const Scalar H = 1500.0;
+    const Scalar h1 = Raw::initialEnthalpy(150 * bar, celsius(300.0), 0.0);
+    const Scalar h2 = Raw::initialEnthalpy(145 * bar, celsius(290.0), 0.0);
+    const std::vector<Perf> perfs = {Perf{900.0, 145 * bar, 3e-6, h2, 0.0}, Perf{H, 150 * bar, 2e-6, h1, 0.0}};
+    const Well well(Geometry::vertical(H, 0.2), perfs);
+    const Scalar thp = 40 * bar;
+    const auto base = well.solveProducer(thp);
+    std::cout << "two-perforation producer: BHP " << base.bottomHolePressure / bar << " bar, surface " << base.surfacePressure / bar << " bar, rates " << base.perforationRate[0] << " " << base.perforationRate[1] << "\n";
+    BOOST_REQUIRE_CLOSE(base.surfacePressure, thp, 1e-6);
+    BOOST_REQUIRE(base.flowing);
+    BOOST_REQUIRE_EQUAL(base.perforationPressure.size(), 2u);
+
+    struct Descriptor { const char* name; Scalar size; std::function<void(Perf&)> change; };
+    const Scalar dp = 1.0e-5 * 150 * bar;
+    const std::vector<Descriptor> descriptors = {
+        {"pressure", dp, [&](Perf& p) { p.pressure += dp; }},
+        {"productivity", 2e-9, [](Perf& p) { p.productivity += 2e-9; }},
+        {"enthalpy", 1.0e3, [](Perf& p) { p.inflowEnthalpy += 1.0e3; }},
+    };
+    std::vector<Well::Perturbation> perturbations;
+    for (std::size_t c = 0; c < 2; ++c) {
+        for (const auto& d : descriptors) {
+            perturbations.push_back({c, [&d](Perf& p) { d.change(p); }, d.size});
+        }
+    }
+    const auto before = well.marchCount();
+    const auto ift = well.producerSensitivities(base, perturbations);
+    const auto marches = well.marchCount() - before;
+    BOOST_REQUIRE(ift);
+    std::cout << "producer: " << perturbations.size() << " perturbations of 2 perforations in " << marches << " marches\n";
+    BOOST_CHECK_EQUAL(marches, perturbations.size() + 1);
+    // finite differences of the fully solved wells; a sensitivity is compared with 2% of the largest one of its kind
+    // (a perforation that takes no flow has none: the finite difference there is noise of the root finder)
+    const auto compare = [&](const std::vector<Descriptor>& descs, const std::vector<Perf>& base_perfs, const Geometry& geo,
+                             const auto& solveFor, const auto& pressuresOf, const std::vector<std::vector<Scalar>>& ift,
+                             const std::vector<Scalar>& basePressures) {
+        std::vector<std::vector<Scalar>> fd;
+        std::vector<Scalar> scale(descs.size(), 0.0);
+        for (std::size_t c = 0; c < 2; ++c) {
+            for (std::size_t j = 0; j < descs.size(); ++j) {
+                auto changed = base_perfs;
+                descs[j].change(changed[c]);
+                const auto p = pressuresOf(solveFor(Well(geo, changed)));
+                std::vector<Scalar> row(2);
+                for (std::size_t i = 0; i < 2; ++i) {
+                    row[i] = (p[i] - basePressures[i]) / descs[j].size;
+                    scale[j] = std::max(scale[j], std::abs(row[i]));
+                }
+                fd.push_back(row);
+            }
+        }
+        for (std::size_t c = 0, k = 0; c < 2; ++c) {
+            for (std::size_t j = 0; j < descs.size(); ++j, ++k) {
+                for (std::size_t i = 0; i < 2; ++i) {
+                    std::cout << "  perforation " << c << " " << descs[j].name << " -> pressure at " << i << ": IFT " << ift[k][i]
+                              << ", finite difference " << fd[k][i] << "\n";
+                    BOOST_CHECK_SMALL(ift[k][i] - fd[k][i], 0.02 * scale[j] + 1e-9);
+                }
+            }
+        }
+    };
+    compare(descriptors, perfs, Geometry::vertical(H, 0.2),
+            [&](const Well& w) { return w.solveProducer(thp, base.bottomHolePressure); },
+            [](const auto& r) { return r.perforationPressure; }, *ift, base.perforationPressure);
+
+    // an injector with two perforations
+    const std::vector<Perf> iperfs = {Perf{600.0, 150 * bar, 0, 0, 1.0e-8}, Perf{1000.0, 152 * bar, 0, 0, 2.0e-8}};
+    const Well injector(Geometry::vertical(1000.0, 0.15), iperfs);
+    const auto ibase = injector.solveInjector(0.01, celsius(20.0), false);
+    BOOST_REQUIRE(ibase.rateReached);
+    const Scalar dpi = 1.0e-5 * 150 * bar;
+    const std::vector<Descriptor> idescriptors = {
+        {"pressure", dpi, [&](Perf& p) { p.pressure += dpi; }},
+        {"injectivity", 1e-11, [](Perf& p) { p.injectivity += 1e-11; }},
+    };
+    std::vector<Well::Perturbation> iperturbations;
+    for (std::size_t c = 0; c < 2; ++c) {
+        for (const auto& d : idescriptors) {
+            iperturbations.push_back({c, [&d](Perf& p) { d.change(p); }, d.size});
+        }
+    }
+    const auto ibefore = injector.marchCount();
+    const auto iift = injector.injectorSensitivities(ibase, 0.01, celsius(20.0), false, iperturbations);
+    BOOST_REQUIRE(iift);
+    BOOST_CHECK_EQUAL(injector.marchCount() - ibefore, iperturbations.size() + 1);
+    std::cout << "injector:\n";
+    compare(idescriptors, iperfs, Geometry::vertical(1000.0, 0.15),
+            [&](const Well& w) { return w.solveInjector(0.01, celsius(20.0), false, ibase.surfacePressure); },
+            [](const auto& r) { return r.perforationPressure; }, *iift, ibase.perforationPressure);
+    // no sensitivities for a well that does not flow
+    BOOST_CHECK(!well.producerSensitivities(Well(Geometry::vertical(H, 0.2), perfs).solveProducer(300 * bar), perturbations));
+}
+
+BOOST_AUTO_TEST_CASE(DeadWellWithSeveralPerforations)
+{
+    // the wellhead pressure cannot be delivered: nothing flows, even if the pressure of a shallower perforation is
+    // above the pressure of the well there
+    const Scalar H = 1500.0;
+    const Scalar h1 = Raw::initialEnthalpy(150 * bar, celsius(300.0), 0.0);
+    const Scalar h2 = Raw::initialEnthalpy(145 * bar, celsius(290.0), 0.0);
+    const Well well(Geometry::vertical(H, 0.2), {Perf{900.0, 145 * bar, 3e-6, h2, 0.0}, Perf{H, 150 * bar, 2e-6, h1, 0.0}});
+    const auto r = well.solveProducer(55 * bar);
+    BOOST_CHECK(!r.flowing);
+    BOOST_CHECK_EQUAL(r.massFlow, 0.0);
+    BOOST_CHECK_EQUAL(r.perforationRate[0], 0.0);
+    BOOST_CHECK_EQUAL(r.perforationRate[1], 0.0);
+}

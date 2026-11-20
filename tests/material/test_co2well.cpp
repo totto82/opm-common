@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <vector>
@@ -488,4 +489,78 @@ BOOST_AUTO_TEST_CASE(FlashFromTheOverallCompositionOverTheRange)
     BOOST_CHECK_SMALL(maxS, 1e-8);
     BOOST_CHECK_SMALL(maxT, 1e-6);
     BOOST_CHECK_SMALL(maxRho, 1e-7);
+}
+
+BOOST_AUTO_TEST_CASE(Co2SensitivitiesFromTheImplicitFunctionTheorem)
+{
+    // pressure, productivity, enthalpy and CO2 fraction of an exsolving brine producer; pressure and injectivity of a CO2 injector
+    const Scalar H = 1500.0, pRes = 200 * bar, TRes = 340.0;
+    Scalar Xeq, Yeq;
+    equilibrium(TRes, pRes, Xeq, Yeq);
+    Geometry geo = Geometry::vertical(H, 0.2);
+    geo.maxStepLength = 25.0;
+    auto perf = Fluid::perforation(H, pRes, TRes, 1.0, 0.9 * Xeq, 0.0, 1.0e-12);
+    perf.productivity = 1e-5;
+    const Well producer(geo, {perf});
+    const Scalar thp = 40 * bar;
+    const auto base = producer.solveProducer(thp);
+    BOOST_REQUIRE(base.flowing);
+
+    const Scalar dpr = 1.0e-5 * pRes;
+    struct Descriptor { const char* name; Scalar size; std::function<void(Perf&)> change; };
+    const std::vector<Descriptor> descriptors = {
+        {"pressure", dpr, [&](Perf& p) { p.pressure += dpr; }},
+        {"productivity", 1e-8, [](Perf& p) { p.productivity += 1e-8; }},
+        {"enthalpy", 1.0e3, [](Perf& p) { p.inflowEnthalpy += 1.0e3; }},
+        {"CO2 fraction", 0.001, [](Perf& p) { p.inflowComposition[0] += 0.001; p.inflowComposition[1] -= 0.001; }},
+    };
+    std::vector<Well::Perturbation> perturbations;
+    for (const auto& d : descriptors) {
+        perturbations.push_back({0, [&d](Perf& p) { d.change(p); }, d.size});
+    }
+    const auto before = producer.marchCount();
+    const auto ift = producer.producerSensitivities(base, perturbations);
+    const auto marches = producer.marchCount() - before;
+    BOOST_REQUIRE(ift);
+    std::cout << "CO2 producer: " << descriptors.size() << " sensitivities in " << marches << " marches\n";
+    BOOST_CHECK_EQUAL(marches, descriptors.size() + 1);
+    for (std::size_t k = 0; k < descriptors.size(); ++k) {
+        auto changed = std::vector<Perf>{perf};
+        descriptors[k].change(changed[0]);
+        const auto r = Well(geo, changed).solveProducer(thp, base.bottomHolePressure);
+        const Scalar fd = (r.perforationPressure[0] - base.perforationPressure[0]) / descriptors[k].size;
+        std::cout << "  " << descriptors[k].name << ": IFT " << (*ift)[k][0] << ", finite difference " << fd << "\n";
+        BOOST_CHECK_SMALL((*ift)[k][0] - fd, 0.03 * std::abs(fd) + 1e-6);
+    }
+    // the composition changes the weight of the column: more CO2, lighter column, lower pressure at the bottom
+    BOOST_CHECK_LT((*ift)[3][0], 0.0);
+
+    Perf iperf;
+    iperf.md = 1000.0;
+    iperf.pressure = 125 * bar;
+    iperf.injectivity = 2.0e-8;
+    Geometry igeo = Geometry::vertical(1000.0, 0.15);
+    igeo.maxStepLength = 25.0;
+    const Well injector(igeo, {iperf});
+    const auto ibase = injector.solveInjector(0.02, 283.15, Fluid::Stream{1.0, 0.0});
+    BOOST_REQUIRE(ibase.rateReached);
+    const Scalar dpi = 1.0e-5 * 125 * bar;
+    const std::vector<Descriptor> idescriptors = {
+        {"pressure", dpi, [&](Perf& p) { p.pressure += dpi; }},
+        {"injectivity", 2e-11, [](Perf& p) { p.injectivity += 2e-11; }},
+    };
+    std::vector<Well::Perturbation> iperturbations;
+    for (const auto& d : idescriptors) {
+        iperturbations.push_back({0, [&d](Perf& p) { d.change(p); }, d.size});
+    }
+    const auto iift = injector.injectorSensitivities(ibase, 0.02, 283.15, Fluid::Stream{1.0, 0.0}, iperturbations);
+    BOOST_REQUIRE(iift);
+    for (std::size_t k = 0; k < idescriptors.size(); ++k) {
+        auto changed = std::vector<Perf>{iperf};
+        idescriptors[k].change(changed[0]);
+        const auto r = Well(igeo, changed).solveInjector(0.02, 283.15, Fluid::Stream{1.0, 0.0}, ibase.surfacePressure);
+        const Scalar fd = (r.perforationPressure[0] - ibase.perforationPressure[0]) / idescriptors[k].size;
+        std::cout << "  injector " << idescriptors[k].name << ": IFT " << (*iift)[k][0] << ", finite difference " << fd << "\n";
+        BOOST_CHECK_SMALL((*iift)[k][0] - fd, 0.03 * std::abs(fd) + 1e-6);
+    }
 }
