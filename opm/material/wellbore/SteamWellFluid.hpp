@@ -53,7 +53,10 @@ public:
         Scalar density;       //!< homogeneous mixture density [kg/m3]
         Scalar viscosity;     //!< mixture viscosity, harmonic in the mass fractions [Pa s]
         Scalar quality;       //!< steam mass fraction
-        Scalar voidFraction;  //!< steam volume fraction
+        Scalar voidFraction;  //!< steam volume fraction without slip
+        Scalar densityLiquid; //!< [kg/m3]
+        Scalar densityVapor;  //!< [kg/m3]
+        Scalar surfaceTension;//!< [N/m]
         int region;           //!< 0: liquid, 1: two-phase, 2: steam
     };
 
@@ -77,15 +80,26 @@ public:
         st.temperature = s.temperature();
         st.quality = x;
         st.voidFraction = s.saturation(gasPhaseIdx);
+        st.densityLiquid = rhoL;
+        st.densityVapor = rhoG;
+        st.surfaceTension = surfaceTension(st.temperature);
         st.density = 1.0 / (x / rhoG + (1.0 - x) / rhoL);
         st.viscosity = 1.0 / (x / s.viscosity(gasPhaseIdx) + (1.0 - x) / s.viscosity(waterPhaseIdx));
         st.region = s.regionId();
         return st;
     }
 
-    //! h minus the saturated liquid enthalpy: negative for subcooled liquid
-    static Scalar phaseChangeMargin(Scalar p, Scalar h)
-    { return h - Flash::saturatedLiquidEnthalpy(p); }
+    //! Surface tension of water against its vapour [N/m] (IAPWS 1994), zero at and above the critical temperature
+    static Scalar surfaceTension(Scalar T)
+    {
+        constexpr Scalar Tc = 647.096;
+        const Scalar tau = 1.0 - T / Tc;
+        return tau > 0.0 ? 0.2358 * std::pow(tau, 1.256) * (1.0 - 0.625 * tau) : 0.0;
+    }
+
+    //! h minus the saturated enthalpy of the boundary: 0 is liquid / two-phase (h - hl), 1 is two-phase / steam (h - hv)
+    static Scalar phaseChangeMargin(Scalar p, Scalar h, int boundary)
+    { return h - (boundary == 0 ? Flash::saturatedLiquidEnthalpy(p) : Flash::saturatedVaporEnthalpy(p)); }
 
     static Scalar injectionEnthalpy(Scalar p, Scalar T, bool vapour)
     { return Provider::injectionEnthalpy(vapour ? gasPhaseIdx : waterPhaseIdx, p, T); }

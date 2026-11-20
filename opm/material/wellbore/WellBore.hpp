@@ -36,13 +36,26 @@
  * Along the path, for the flow direction s (up for a producer, down for an injector), with the
  * mass flow mdot, the mass flux G = mdot/A and the elevation z (up positive):
  *   mass:      mdot is the sum of the perforation inflows (outflows) that were passed,
- *   energy:    h + v^2/2 + g z is constant in an interval (adiabatic; mixing at perforations
- *              uses the static enthalpies),
- *   momentum:  dp/ds = - rho g dz/ds - f/D G^2/(2 rho) - G dv/ds.
- * The fluid is homogeneous (no slip, the phases flow with the same velocity) with the mixture
- * density rho and viscosity mu from the p-h flash of the fluid, and the Churchill friction factor.
- * Because the energy equation is in terms of the enthalpy, the phase state, the temperature
- * and the densities follow from the (p, h) flash, as for the reservoir models.
+ *   energy:    h + kinetic energy + g z is constant in an interval apart from the heat loss (mixing at
+ *              perforations uses the static enthalpies),
+ *   momentum:  dp/ds = - rho_m g dz/ds - f/D G^2/(2 rho) - d(momentum flux)/ds.
+ * The phase state, the temperature and the phase densities follow from the (p, h) flash of the
+ * fluid, as for the reservoir models. The phases flow with the same velocity (homogeneous flow,
+ * the default) or with slip according to the Zuber-Findlay drift-flux model,
+ *   u_g = C0 j + u_d,   alpha = j_g / (C0 j + u_d),
+ * with j the total superficial velocity, the bubble rise velocity u_d = 1.53 (g sigma (rho_l - rho_g) / rho_l^2)^(1/4)
+ * times the sine of the inclination, and the distribution parameter C0. u_d changes sign with the
+ * direction of the flow (the gas rises against a downward flow), and C0 -> 1 and u_d -> 0 for a pure
+ * vapour so that alpha = 1 at a quality of 1 (a regularisation: the correlation is for intermediate
+ * void fractions). The in-situ mixture density rho_m = alpha rho_g + (1 - alpha) rho_l goes into the
+ * hydrostatic term and the kinetic energy and momentum flux follow from the phase velocities; the
+ * friction uses the no-slip density and viscosity and the Churchill friction factor.
+ *
+ * The well can lose heat to the formation, q' (T - T_ambient(z)) per length with an overall heat
+ * transfer coefficient q' [W/(m K)] and an ambient temperature that is linear in the true vertical
+ * depth. The loss is implicit in the temperature at the end of a step, so that the fluid cannot
+ * cool below the ambient temperature however low the flow. A well without flow is in thermal
+ * equilibrium with the formation (liquid at the ambient temperature).
  *
  * The inflow performance of a perforation does not depend on how the reservoir cell was obtained:
  *  producer: mdot_i = productivity_i (p_res,i - p_well,i)^+ at the enthalpy inflowEnthalpy_i
@@ -57,9 +70,11 @@
  * inflow performance curve and the outflow curve intersect twice.
  *
  * The fluid is a class with
- *   struct State { T, density, viscosity, quality, voidFraction; int region; };
+ *   struct State { temperature, density (no slip), viscosity, quality (steam mass fraction), voidFraction (no slip),
+ *                  densityLiquid, densityVapor, surfaceTension; int region; };
  *   static State state(Scalar p, Scalar h);                  // throws if (p,h) is not valid
- *   static Scalar phaseChangeMargin(Scalar p, Scalar h);     // changes sign at the phase change
+ *   static Scalar phaseChangeMargin(Scalar p, Scalar h, int boundary);
+ *                           // changes sign at the boundary between the regions boundary and boundary + 1
  *   static Scalar injectionEnthalpy(Scalar p, Scalar T, bool vapour);
  *   static Scalar minPressure(); static Scalar maxPressure();
  * see Opm::SteamWellFluid.
@@ -103,6 +118,25 @@ struct WellBoreGeometry
     }
 };
 
+//! Heat loss to the formation and slip between the phases
+template <class Scalar>
+struct WellBoreOptions
+{
+    struct HeatLoss
+    {
+        Scalar coefficient{0.0};            //!< overall coefficient per length q' [W/(m K)], 0: adiabatic
+        Scalar surfaceTemperature{288.15};  //!< ambient temperature at the surface [K]
+        Scalar gradient{0.03};              //!< increase of the ambient temperature with the depth [K/m]
+    } heatLoss;
+
+    struct Slip
+    {
+        bool driftFlux{false};              //!< false: homogeneous flow
+        Scalar distributionParameter{1.2};  //!< C0
+        Scalar driftCoefficient{1.53};      //!< u_d = coefficient (g sigma (rho_l - rho_g) / rho_l^2)^(1/4)
+    } slip;
+};
+
 template <class Scalar>
 struct WellBorePerforation
 {
@@ -120,8 +154,11 @@ struct WellBoreProfilePoint
     Scalar pressure, temperature, enthalpy;
     Scalar massFlow;       //!< [kg/s]
     Scalar steamQuality;   //!< mass fraction of the vapour
-    Scalar voidFraction;   //!< volume fraction of the vapour
-    Scalar density, velocity;
+    Scalar voidFraction;   //!< volume fraction of the vapour in the pipe (with slip)
+    Scalar density;        //!< in-situ mixture density [kg/m3]
+    Scalar velocity;       //!< total superficial velocity [m/s]
+    Scalar kineticEnergy;  //!< kinetic energy of the flow per mass [J/kg]
+    Scalar heatLossRate{0};//!< heat lost to the formation per length at this point [W/m]
     int region;
 };
 
@@ -140,7 +177,8 @@ struct WellBoreResult
     std::vector<Scalar> perforationEnthalpy;
     //! the profile from the surface down (substeps included)
     std::vector<WellBoreProfilePoint<Scalar>> profile;
-    //! where the fluid changes phase (flashing in a producer, condensing in an injector)
+    //! where the fluid first changes phase region in the direction of the flow (flashing in a
+    //! producer, condensation or the end of the superheat in an injector)
     std::optional<Scalar> phaseChangeMd;
     std::optional<Scalar> phaseChangePressure;
     //! injector: mass flow that was not taken up by the perforations (zero at the solution)
@@ -155,14 +193,16 @@ public:
     using Perforation = WellBorePerforation<Scalar>;
     using Result = WellBoreResult<Scalar>;
     using ProfilePoint = WellBoreProfilePoint<Scalar>;
+    using Options = WellBoreOptions<Scalar>;
 
     static constexpr Scalar gravity = 9.80665;
 
     /*!
      * The perforations must lie on the path. The path is cut after the deepest perforation.
      */
-    WellBore(const Geometry& geometry, std::vector<Perforation> perforations)
+    WellBore(const Geometry& geometry, std::vector<Perforation> perforations, const Options& options = {})
         : perforations_(std::move(perforations))
+        , options_(options)
     {
         if (geometry.points.size() < 2 || geometry.diameter.size() + 1 != geometry.points.size()
             || geometry.roughness.size() + 1 != geometry.points.size()) {
@@ -243,74 +283,106 @@ public:
                 return -huge_;   // too low a pressure for a valid state
             }
         };
-        const Scalar fHigh = f(pHigh);
-        if (!(fHigh > 0.0)) {
-            return producerAt(pHigh, true);   // dead well
-        }
 
-        // the first sign change from the high pressure side
+        // Scan down from the pressure at which nothing flows. f is the surface pressure that the
+        // well delivers minus the tubing head pressure. With heat loss f is negative at low rates (a cold
+        // column is heavy) and positive when the flow keeps the fluid hot: the well can only flow
+        // once f has been positive. The stable operating point is where f falls to zero again
+        // (the outflow curve rises with the rate), the first such point from the high pressure side.
         const Scalar step = 0.005 * pHigh;
+        const Scalar pMin = Fluid::minPressure();
         Scalar upper = pHigh;
         Scalar lower = pHigh;
-        Scalar fLower = fHigh;
-        const Scalar pMin = Fluid::minPressure();
+        Scalar fUpper = f(pHigh);
+        Scalar fLower = fUpper;
+        bool seenPositive = fUpper > 0.0;
         bool found = false;
         while (lower - step > pMin) {
             upper = lower;
+            fUpper = fLower;
             lower -= step;
             fLower = f(lower);
-            if (fLower <= 0.0) {
+            if (fLower > 0.0) {
+                seenPositive = true;
+            }
+            else if (seenPositive) {
                 found = true;
                 break;
             }
         }
+        if (!seenPositive) {
+            return producerAt(pHigh, true);   // dead well
+        }
         if (!found) {
             throw std::runtime_error("WellBore: no producer solution above the minimum pressure");
         }
-        const Scalar pb = brent_(f, lower, upper, fLower, f(upper), 1e-10 * pHigh);
+        const Scalar pb = brent_(f, lower, upper, fLower, fUpper, 1e-10 * pHigh);
+        if (!(std::abs(f(pb)) < 1e-6 * tubingHeadPressure)) {
+            throw std::runtime_error("WellBore: the producer solution is outside the validity range of the fluid");
+        }
         return producerAt(pb, true);
     }
 
     /*!
      * \brief Injector with the given volume rate [m3/s] of the fluid at the injection temperature and
      *        the surface pressure. The fluid is steam if vapour is set, otherwise liquid.
+     *
+     * The mass rate is the volume rate times the density at the surface pressure, so that for
+     * steam the problem can have several solutions: one at a very low surface pressure, where the
+     * little steam condenses and fills the well with water, and the solutions where the steam reaches
+     * the reservoir. The solution with the highest surface pressure is taken.
      */
     Result solveInjector(Scalar surfaceVolumeRate, Scalar temperature, bool vapour) const
     {
-        const auto f = [&](Scalar ps) {
+        // the remaining flow at the bottom; not valid if the march leaves the range of the fluid
+        const auto remaining = [&](Scalar ps) -> std::optional<Scalar> {
             try {
                 return injectorAt(ps, surfaceVolumeRate, temperature, vapour, false).remainingMassFlow;
             }
             catch (const std::exception&) {
-                return huge_;   // too low a pressure for a valid state
+                return std::nullopt;
             }
         };
+        const auto f = [&](Scalar ps) {
+            const auto v = remaining(ps);
+            return v ? *v : huge_;
+        };
 
-        // the remaining flow decreases with the surface pressure: search upwards
-        Scalar lower = Fluid::minPressure() * 1.05;
-        Scalar fLower = f(lower);
-        if (fLower <= 0.0) {
+        Scalar prev = Fluid::minPressure() * 1.05;
+        auto fPrev = remaining(prev);
+        if (fPrev && *fPrev <= 0.0) {
             throw std::runtime_error("WellBore: the perforations take the injection rate even at the lowest "
                                      "surface pressure (the weight of the fluid column is enough)");
         }
-        Scalar upper = lower;
-        Scalar fUpper = fLower;
-        bool found = false;
         const Scalar pMax = Fluid::maxPressure();
-        while (!found && upper < pMax) {
-            lower = upper;
-            fLower = fUpper;
-            upper = std::min(pMax, upper * 1.02);
-            fUpper = f(upper);
-            found = fUpper <= 0.0;
+        // the remaining flow falls through zero where the surface pressure is right; only two
+        // neighbouring valid evaluations count as a bracket
+        bool found = false;
+        Scalar lower = prev, upper = prev, fLower = 0.0, fUpper = 0.0;
+        while (prev < pMax) {
+            const Scalar ps = std::min(pMax, prev * 1.02);
+            const auto fv = remaining(ps);
+            if (fPrev && fv && *fPrev > 0.0 && *fv <= 0.0) {
+                found = true;
+                lower = prev;
+                upper = ps;
+                fLower = *fPrev;
+                fUpper = *fv;
+            }
+            prev = ps;
+            fPrev = fv;
         }
         if (!found) {
             throw std::runtime_error("WellBore: the injection rate cannot be taken up below the maximum pressure");
         }
-        // f decreases: use the negated function so that brent_ sees the same sign convention
+        // f decreases through zero: use the negated function so that brent_ sees an increasing one
         const auto g = [&](Scalar ps) { return -f(ps); };
         const Scalar ps = brent_(g, lower, upper, -fLower, -fUpper, 1e-10 * upper);
-        return injectorAt(ps, surfaceVolumeRate, temperature, vapour, true);
+        const Result r = injectorAt(ps, surfaceVolumeRate, temperature, vapour, true);
+        if (!(std::abs(r.remainingMassFlow) < 1e-6 * r.massFlow)) {
+            throw std::runtime_error("WellBore: the injector solution is outside the validity range of the fluid");
+        }
+        return r;
     }
 
     /*!
@@ -349,7 +421,10 @@ public:
                 r.perforationEnthalpy[node.perforation] = perf.inflowEnthalpy;
             }
             if (record) {
-                prof.push_back(point_(node, p, h, mdot, &nodes_[k]));
+                Scalar sinTheta, direction;
+                if (k > 0) { orientation_(nodes_[k], nodes_[k - 1], sinTheta, direction); }
+                else { orientation_(nodes_[1], nodes_[0], sinTheta, direction); }
+                prof.push_back(point_(node, p, h, mdot, sinTheta, direction));
             }
         }
         r.flowing = mdot > 0.0;
@@ -394,7 +469,10 @@ public:
             }
             if (record) {
                 // the flow that arrives at the node
-                prof.push_back(point_(node, p, h, mdot, &node));
+                Scalar sinTheta, direction;
+                if (k > 0) { orientation_(nodes_[k - 1], nodes_[k], sinTheta, direction); }
+                else { orientation_(nodes_[0], nodes_[1], sinTheta, direction); }
+                prof.push_back(point_(node, p, h, mdot, sinTheta, direction));
             }
             if (node.perforation >= 0) {
                 const auto& perf = perforations_[node.perforation];
@@ -428,15 +506,83 @@ private:
 
     static constexpr Scalar huge_ = 1.0e30;
 
-    ProfilePoint point_(const Node& node, Scalar p, Scalar h, Scalar mdot, const Node* diameterNode) const
+    //! The mixture properties of a flowing state
+    struct Mix
     {
-        return pointAt_(node.md, node.tvd, p, h, mdot, diameterNode->diameter);
+        Scalar alpha;      //!< vapour volume fraction in the pipe
+        Scalar rho;        //!< in-situ mixture density
+        Scalar kinetic;    //!< kinetic energy per mass
+        Scalar momentum;   //!< momentum flux G u [Pa]
+        Scalar velocity;   //!< total superficial velocity
+    };
+
+    /*!
+     * \param sinTheta  sine of the inclination from the horizontal
+     * \param direction +1 if the flow goes up, -1 if it goes down (irrelevant for horizontal flow)
+     */
+    Mix mix_(const typename Fluid::State& s, Scalar G, Scalar sinTheta, Scalar direction) const
+    {
+        Mix m;
+        const Scalar x = s.quality;
+        const Scalar rhoL = s.densityLiquid;
+        const Scalar rhoG = s.densityVapor;
+        const Scalar jG = x * G / rhoG;
+        const Scalar jL = (1.0 - x) * G / rhoL;
+        const Scalar j = jG + jL;
+        m.velocity = j;
+        if (x <= 0.0) {
+            m.alpha = 0.0;
+        }
+        else if (x >= 1.0) {
+            m.alpha = 1.0;
+        }
+        else if (!(j > 0.0)) {
+            // no flow: the equilibrium state without slip; with drift flux the gas rises out, which is the limit alpha -> 0
+            m.alpha = options_.slip.driftFlux ? 0.0 : s.voidFraction;
+        }
+        else if (!options_.slip.driftFlux) {
+            m.alpha = jG / j;
+        }
+        else {
+            const Scalar beta = jG / j;
+            const Scalar c0 = 1.0 + (options_.slip.distributionParameter - 1.0) * (1.0 - beta);
+            const Scalar sigma = std::max(s.surfaceTension, 0.0);
+            const Scalar ud = options_.slip.driftCoefficient
+                * std::pow(gravity * sigma * std::max(rhoL - rhoG, 0.0) / (rhoL * rhoL), 0.25)
+                * sinTheta * direction * std::sqrt(1.0 - beta);
+            m.alpha = std::clamp(jG / std::max(c0 * j + ud, jG), 0.0, 1.0);
+        }
+        m.rho = m.alpha * rhoG + (1.0 - m.alpha) * rhoL;
+        const Scalar uG = m.alpha > 0.0 ? jG / m.alpha : 0.0;
+        const Scalar uL = m.alpha < 1.0 ? jL / (1.0 - m.alpha) : 0.0;
+        m.kinetic = 0.5 * (x * uG * uG + (1.0 - x) * uL * uL);
+        m.momentum = G * (x * uG + (1.0 - x) * uL);
+        return m;
     }
 
-    static ProfilePoint pointAt_(Scalar md, Scalar tvd, Scalar p, Scalar h, Scalar mdot, Scalar diameter)
+    Scalar ambientTemperature_(Scalar tvd) const
+    { return options_.heatLoss.surfaceTemperature + options_.heatLoss.gradient * tvd; }
+
+    //! sine of the inclination and the flow direction of an interval, from a to b
+    static void orientation_(const Node& a, const Node& b, Scalar& sinTheta, Scalar& direction)
+    {
+        const Scalar length = std::abs(b.md - a.md);
+        const Scalar rise = -(b.tvd - a.tvd);
+        sinTheta = length > 0.0 ? std::min(1.0, std::abs(rise) / length) : 1.0;
+        direction = rise >= 0.0 ? 1.0 : -1.0;
+    }
+
+    ProfilePoint point_(const Node& node, Scalar p, Scalar h, Scalar mdot, Scalar sinTheta, Scalar direction) const
+    {
+        return pointAt_(node.md, node.tvd, p, h, mdot, node.diameter, sinTheta, direction);
+    }
+
+    ProfilePoint pointAt_(Scalar md, Scalar tvd, Scalar p, Scalar h, Scalar mdot, Scalar diameter,
+                          Scalar sinTheta, Scalar direction) const
     {
         const auto s = Fluid::state(p, h);
         const Scalar area = 0.25 * M_PI * diameter * diameter;
+        const Mix m = mix_(s, mdot / area, sinTheta, direction);
         ProfilePoint pt;
         pt.md = md;
         pt.tvd = tvd;
@@ -445,9 +591,11 @@ private:
         pt.enthalpy = h;
         pt.massFlow = mdot;
         pt.steamQuality = s.quality;
-        pt.voidFraction = s.voidFraction;
-        pt.density = s.density;
-        pt.velocity = mdot / (area * s.density);
+        pt.voidFraction = m.alpha;
+        pt.density = m.rho;
+        pt.velocity = m.velocity;
+        pt.kineticEnergy = m.kinetic;
+        pt.heatLossRate = mdot > 0.0 ? options_.heatLoss.coefficient * (s.temperature - ambientTemperature_(tvd)) : 0.0;
         pt.region = s.region;
         return pt;
     }
@@ -463,8 +611,8 @@ private:
 
     /*!
      * Advances the state from node a to node b in the direction of the flow. The elevation
-     * increases if b is above a. Steps of at most maxStep_ are taken, each solved by fixed point
-     * iteration for the (p, h) at its end.
+     * increases if b is above a. Steps of at most maxStep_ are taken, each solved by iteration
+     * for the (p, h) at its end.
      */
     void march_(Scalar& p, Scalar& h, Scalar mdot, const Node& a, const Node& b, Scalar diameter,
                 Scalar roughness, std::vector<ProfilePoint>* prof) const
@@ -475,38 +623,53 @@ private:
         const Scalar rise = -(b.tvd - a.tvd) / n;   // elevation gain per step
         const Scalar area = 0.25 * M_PI * diameter * diameter;
         const Scalar G = mdot / area;
+        Scalar sinTheta, direction;
+        orientation_(a, b, sinTheta, direction);
+        const Scalar ua = options_.heatLoss.coefficient;
 
         for (int step = 1; step <= n; ++step) {
+            const Scalar tvdEnd = a.tvd + (b.tvd - a.tvd) * step / n;
             const auto sa = Fluid::state(p, h);
-            const Scalar va = G / sa.density;
+            const Mix ma = mix_(sa, G, sinTheta, direction);
             Scalar pb = p;
             Scalar hb = h;
             if (mdot <= 0.0) {
-                // no flow: a static column at constant enthalpy
+                // no flow: a static column, in thermal equilibrium with the formation if the well loses heat
                 for (int it = 0; it < 5; ++it) {
+                    if (ua > 0.0) {
+                        hb = Fluid::injectionEnthalpy(pb, ambientTemperature_(tvdEnd), false);
+                    }
                     const auto sb = Fluid::state(pb, hb);
-                    pb = p - 0.5 * (sa.density + sb.density) * gravity * rise;
+                    pb = p - 0.5 * (ma.rho + sb.density) * gravity * rise;
                 }
             }
             else {
                 bool converged = false;
                 for (int it = 0; it < 200 && !converged; ++it) {
                     const auto sb = Fluid::state(pb, hb);
-                    const Scalar rho = 0.5 * (sa.density + sb.density);
+                    const Mix mb = mix_(sb, G, sinTheta, direction);
+                    const Scalar rhoNoSlip = 0.5 * (sa.density + sb.density);
                     const Scalar mu = 0.5 * (sa.viscosity + sb.viscosity);
-                    const Scalar vb = G / sb.density;
                     const Scalar f = frictionFactor_(G * diameter / mu, roughness / diameter);
-                    const Scalar dpFriction = f * dl / diameter * G * G / (2.0 * rho);
-                    const Scalar dpGravity = rho * gravity * rise;
-                    const Scalar dpAcceleration = G * (vb - va);
+                    const Scalar dpFriction = f * dl / diameter * G * G / (2.0 * rhoNoSlip);
+                    const Scalar dpGravity = 0.5 * (ma.rho + mb.rho) * gravity * rise;
+                    const Scalar dpAcceleration = mb.momentum - ma.momentum;
                     const Scalar pNew = p - dpGravity - dpFriction - dpAcceleration;
-                    const Scalar hNew = h - gravity * rise + 0.5 * (va * va - vb * vb);
+                    // heat loss, implicit in the temperature at the end of the step
+                    const Scalar heatLoss = ua * dl * (sb.temperature - ambientTemperature_(tvdEnd));
+                    const Scalar hNew = h - gravity * rise + (ma.kinetic - mb.kinetic) - heatLoss / mdot;
                     if (!(pNew > 0.0) || !std::isfinite(hNew)) {
                         throw std::runtime_error("WellBore: the pressure falls to zero (choked flow?)");
                     }
                     converged = std::abs(pNew - pb) < 1e-11 * p && std::abs(hNew - hb) < 1e-9 * std::abs(h) + 1e-7;
-                    const Scalar omega = it < 30 ? 1.0 : 0.5;
-                    pb += omega * (pNew - pb);
+                    Scalar omega = it < 30 ? 1.0 : 0.5;
+                    if (ua > 0.0) {
+                        // Newton on the stiff temperature term: d(heat loss/mdot)/dh = ua dl / (mdot cp)
+                        const Scalar dh = 1.0e3;
+                        const Scalar dTdh = (Fluid::state(pb, hb + dh).temperature - sb.temperature) / dh;
+                        omega /= 1.0 + ua * dl / mdot * std::max(dTdh, 0.0);
+                    }
+                    pb += (pNew - pb) * (it < 30 ? 1.0 : 0.5);
                     hb += omega * (hNew - hb);
                 }
                 if (!converged) {
@@ -517,43 +680,40 @@ private:
             h = hb;
             if (prof && step < n) {
                 const Scalar f = static_cast<Scalar>(step) / n;
-                prof->push_back(pointAt_(a.md + (b.md - a.md) * f, a.tvd + (b.tvd - a.tvd) * f, p, h, mdot, diameter));
+                prof->push_back(pointAt_(a.md + (b.md - a.md) * f, tvdEnd, p, h, mdot, diameter, sinTheta, direction));
             }
         }
     }
 
-    //! The depth where the margin to the phase change changes sign (first from the bottom for a producer)
+    //! The first change of the phase region in the direction of the flow, located by the margin to the boundary
     void findPhaseChange_(Result& r, bool producerDirection) const
     {
-        // profile from the surface down: look from the bottom up (a producer flashes on its way up), or
-        // from the surface down for an injector (it condenses on its way down): in both cases the first
-        // change in the flow direction
+        // the profile is from the surface down: a producer flows up (look from the bottom), an injector down
         const auto& prof = r.profile;
         if (prof.size() < 2) {
             return;
         }
-        std::vector<Scalar> margin(prof.size());
-        for (std::size_t i = 0; i < prof.size(); ++i) {
-            margin[i] = Fluid::phaseChangeMargin(prof[i].pressure, prof[i].enthalpy);
-        }
-        const auto crossing = [&](std::size_t i, std::size_t j) {
-            // between points i and j with opposite sign margins
-            const Scalar w = margin[i] / (margin[i] - margin[j]);
+        const auto locate = [&](std::size_t i, std::size_t j) {
+            // between the points i (upstream) and j with different regions
+            const int boundary = std::min(prof[i].region, prof[j].region);
+            const Scalar mi = Fluid::phaseChangeMargin(prof[i].pressure, prof[i].enthalpy, boundary);
+            const Scalar mj = Fluid::phaseChangeMargin(prof[j].pressure, prof[j].enthalpy, boundary);
+            const Scalar w = std::abs(mi - mj) > 0.0 ? std::clamp(mi / (mi - mj), Scalar(0), Scalar(1)) : 0.5;
             r.phaseChangeMd = prof[i].md + w * (prof[j].md - prof[i].md);
             r.phaseChangePressure = prof[i].pressure + w * (prof[j].pressure - prof[i].pressure);
         };
         if (producerDirection) {
             for (std::size_t i = prof.size() - 1; i > 0; --i) {
-                if ((margin[i] < 0.0) != (margin[i - 1] < 0.0)) {
-                    crossing(i, i - 1);
+                if (prof[i].region != prof[i - 1].region) {
+                    locate(i, i - 1);
                     return;
                 }
             }
         }
         else {
             for (std::size_t i = 0; i + 1 < prof.size(); ++i) {
-                if ((margin[i] < 0.0) != (margin[i + 1] < 0.0)) {
-                    crossing(i, i + 1);
+                if (prof[i].region != prof[i + 1].region) {
+                    locate(i, i + 1);
                     return;
                 }
             }
@@ -627,6 +787,7 @@ private:
 
     std::vector<Node> nodes_;
     std::vector<Perforation> perforations_;
+    Options options_;
     Scalar maxStep_{10.0};
 };
 

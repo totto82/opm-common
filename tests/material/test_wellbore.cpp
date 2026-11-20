@@ -67,7 +67,7 @@ void printProfile(const Opm::WellBoreResult<Scalar>& r, int every)
 
 // total energy per mass, h + v^2/2 + g z (z up)
 Scalar totalEnergy(const Opm::WellBoreProfilePoint<Scalar>& pt)
-{ return pt.enthalpy + 0.5 * pt.velocity * pt.velocity - g * pt.tvd; }
+{ return pt.enthalpy + pt.kineticEnergy - g * pt.tvd; }
 
 // hydrostatic integration from the surface down (RK4) at the enthalpy hTop + g*tvd (adiabatic, no flow)
 Scalar hydrostaticPressure(Scalar pTop, Scalar hTop, Scalar tvd)
@@ -207,8 +207,8 @@ BOOST_AUTO_TEST_CASE(PhaseChangeDepthFromTheHydrostaticColumn)
         ++k;
     }
     // prof[k] is below the change, prof[k-1] above
-    const Scalar mLow = Fluid::phaseChangeMargin(prof[k].pressure, prof[k].enthalpy);
-    const Scalar mUp = Fluid::phaseChangeMargin(prof[k - 1].pressure, prof[k - 1].enthalpy);
+    const Scalar mLow = Fluid::phaseChangeMargin(prof[k].pressure, prof[k].enthalpy, 0);
+    const Scalar mUp = Fluid::phaseChangeMargin(prof[k - 1].pressure, prof[k - 1].enthalpy, 0);
     BOOST_CHECK_LT(mLow, 0.0);
     BOOST_CHECK_GE(mUp, 0.0);
     BOOST_CHECK_SMALL(mUp - mLow, 1.0e4);   // a step crosses the line by less than 10 kJ/kg
@@ -236,7 +236,7 @@ BOOST_AUTO_TEST_CASE(ThreePerforationsMassAndEnergyBalance)
     }
     BOOST_CHECK_CLOSE(sum, r.massFlow, 1e-8);
     const auto& top = r.profile.front();
-    const Scalar etop = r.massFlow * (top.enthalpy + 0.5 * top.velocity * top.velocity);
+    const Scalar etop = r.massFlow * (top.enthalpy + top.kineticEnergy);
     std::cout << "energy flux at the surface " << etop / 1e6 << " MW, from the perforations " << energy / 1e6
               << " MW\n";
     BOOST_CHECK_SMALL(etop - energy, 1e-3 * std::abs(energy));
@@ -308,4 +308,240 @@ BOOST_AUTO_TEST_CASE(SteamInjector)
         BOOST_CHECK_SMALL(totalEnergy(pt) - E0, 2.0);
     }
     BOOST_CHECK_GT(r.bottomHolePressure, r.surfacePressure);
+}
+
+namespace {
+
+using Options = Opm::WellBoreOptions<Scalar>;
+
+// integral of the heat loss rate along the profile (trapezoid in the measured depth) [W]
+Scalar integratedHeatLoss(const Opm::WellBoreResult<Scalar>& r)
+{
+    Scalar sum = 0.0;
+    for (std::size_t i = 0; i + 1 < r.profile.size(); ++i) {
+        sum += 0.5 * (r.profile[i].heatLossRate + r.profile[i + 1].heatLossRate)
+            * (r.profile[i + 1].md - r.profile[i].md);
+    }
+    return sum;
+}
+
+// the drift-flux void fraction of a profile point, computed from its state
+Scalar driftFluxVoid(const Opm::WellBoreProfilePoint<Scalar>& pt, Scalar diameter, Scalar c0Param, Scalar direction)
+{
+    const auto s = Fluid::state(pt.pressure, pt.enthalpy);
+    const Scalar G = pt.massFlow / (0.25 * M_PI * diameter * diameter);
+    const Scalar jG = s.quality * G / s.densityVapor;
+    const Scalar jL = (1.0 - s.quality) * G / s.densityLiquid;
+    const Scalar j = jG + jL;
+    const Scalar beta = jG / j;
+    const Scalar c0 = 1.0 + (c0Param - 1.0) * (1.0 - beta);
+    const Scalar ud = 1.53 * std::pow(g * s.surfaceTension * (s.densityLiquid - s.densityVapor)
+                                      / (s.densityLiquid * s.densityLiquid), 0.25)
+        * direction * std::sqrt(1.0 - beta);
+    return std::min(1.0, jG / (c0 * j + ud));   // the gas cannot occupy more than the pipe
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(DeviatedAndHorizontalPaths)
+{
+    const Scalar hRes = Raw::initialEnthalpy(150 * bar, celsius(80.0), 0.0);
+    const Scalar thp = 40 * bar;
+    // the same true vertical depth with a longer path, and a horizontal section at the end
+    Geometry dev;
+    dev.points = {{0.0, 0.0}, {300.0, 300.0}, {1500.0, 1000.0}};
+    dev.diameter = {0.3, 0.3};
+    dev.roughness = {4.5e-5, 4.5e-5};
+    Geometry hor;
+    hor.points = {{0.0, 0.0}, {1000.0, 1000.0}, {2000.0, 1000.0}};
+    hor.diameter = {0.3, 0.3};
+    hor.roughness = {4.5e-5, 4.5e-5};
+    const auto vert = Well(Geometry::vertical(1000.0, 0.3), {Perf{1000.0, 150 * bar, 1e-5, hRes, 0.0}}).solveProducer(thp);
+    const auto rd = Well(dev, {Perf{1500.0, 150 * bar, 1e-5, hRes, 0.0}}).solveProducer(thp);
+    const auto rh = Well(hor, {Perf{2000.0, 150 * bar, 1e-5, hRes, 0.0}}).solveProducer(thp);
+    const Scalar hydro = hydrostaticPressure(thp, hRes - g * 1000.0, 1000.0);
+    std::cout << "BHP vertical " << vert.bottomHolePressure / bar << " bar, deviated " << rd.bottomHolePressure / bar
+              << " bar, with a horizontal section " << rh.bottomHolePressure / bar << " bar, hydrostatic (TVD 1000 m) "
+              << hydro / bar << " bar\n";
+    // the same hydrostatic head, and only the friction of the longer path on top
+    BOOST_CHECK_GT(rd.bottomHolePressure, vert.bottomHolePressure);
+    BOOST_CHECK_GT(rh.bottomHolePressure, rd.bottomHolePressure);
+    BOOST_CHECK_SMALL(rd.bottomHolePressure - hydro, 0.1 * bar);
+    BOOST_CHECK_SMALL(rh.bottomHolePressure - hydro, 0.15 * bar);
+    // the pressure changes along the horizontal section by friction only
+    for (const auto& pt : rh.profile) {
+        if (pt.md > 1000.0) {
+            BOOST_CHECK_SMALL(pt.pressure - rh.bottomHolePressure, 0.1 * bar);
+            BOOST_CHECK_LE(pt.pressure, rh.bottomHolePressure);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(HeatLossEnergyBalance)
+{
+    const Scalar H = 1500.0;
+    const Scalar pRes = 150 * bar;
+    const Scalar hRes = Raw::initialEnthalpy(pRes, celsius(300.0), 0.0);
+    Options opt;
+    opt.heatLoss.coefficient = 0.5;   // W/(m K)
+    opt.heatLoss.surfaceTemperature = celsius(15.0);
+    opt.heatLoss.gradient = 0.03;
+    const std::vector<Perf> perf = {Perf{H, pRes, 2e-6, hRes, 0.0}};
+    const Well adiabatic(Geometry::vertical(H, 0.2), perf);
+    const Well losing(Geometry::vertical(H, 0.2), perf, opt);
+    const auto ra = adiabatic.solveProducer(45 * bar);
+    const auto rl = losing.solveProducer(45 * bar);
+    BOOST_REQUIRE(ra.flowing && rl.flowing);
+    BOOST_REQUIRE(ra.phaseChangeMd && rl.phaseChangeMd);
+    std::cout << "adiabatic: " << ra.massFlow << " kg/s, surface " << ra.surfaceTemperature - 273.15 << " C, quality "
+              << ra.profile.front().steamQuality << ", flash at " << *ra.phaseChangeMd << " m\n";
+    std::cout << "heat loss: " << rl.massFlow << " kg/s, surface " << rl.surfaceTemperature - 273.15 << " C, quality "
+              << rl.profile.front().steamQuality << ", flash at " << *rl.phaseChangeMd << " m, loss "
+              << integratedHeatLoss(rl) / 1e3 << " kW\n";
+    BOOST_CHECK_CLOSE(rl.surfacePressure, 45 * bar, 1e-6);
+    BOOST_CHECK_LT(rl.profile.front().steamQuality, ra.profile.front().steamQuality);
+    // both are two-phase at the surface: the temperature is the saturation temperature at the same pressure
+    BOOST_CHECK_SMALL(rl.surfaceTemperature - ra.surfaceTemperature, 1e-6);
+    BOOST_CHECK_GT(integratedHeatLoss(rl), 0.0);
+    for (const auto* res : {&ra, &rl}) {
+        int last = res->profile.back().region;
+        for (std::size_t i = res->profile.size() - 1; i > 0; --i) {
+            if (res->profile[i - 1].region != last) {
+                std::cout << "  region " << last << " -> " << res->profile[i - 1].region << " between md "
+                          << res->profile[i].md << " and " << res->profile[i - 1].md << "\n";
+                last = res->profile[i - 1].region;
+            }
+        }
+    }
+    // the energy that leaves the fluid is the heat that was lost
+    const auto& top = rl.profile.front();
+    const auto& bottom = rl.profile.back();
+    const Scalar dE = rl.massFlow * (totalEnergy(bottom) - totalEnergy(top));
+    BOOST_CHECK_SMALL(dE - integratedHeatLoss(rl), 0.02 * integratedHeatLoss(rl));
+    // zero coefficient is the adiabatic well
+    Options none;
+    const auto r0 = Well(Geometry::vertical(H, 0.2), perf, none).solveProducer(45 * bar);
+    BOOST_CHECK_CLOSE(r0.bottomHolePressure, ra.bottomHolePressure, 1e-9);
+}
+
+BOOST_AUTO_TEST_CASE(SlowFlowCoolsToTheAmbientTemperature)
+{
+    const Scalar H = 1500.0;
+    const Scalar pRes = 150 * bar;
+    const Scalar hRes = Raw::initialEnthalpy(pRes, celsius(120.0), 0.0);
+    Options opt;
+    opt.heatLoss.coefficient = 30.0;
+    opt.heatLoss.surfaceTemperature = celsius(15.0);
+    opt.heatLoss.gradient = 0.03;
+    const Well well(Geometry::vertical(H, 0.2), {Perf{H, pRes, 1e-7, hRes, 0.0}}, opt);
+    // the cold column (147 bar) leaves little for the wellhead: the flow is too slow to keep the fluid warm
+    const auto r = well.solveProducer(2 * bar);
+    BOOST_REQUIRE(r.flowing);
+    std::cout << "slow producer: " << r.massFlow << " kg/s, surface T " << r.surfaceTemperature - 273.15 << " C\n";
+    // the heat loss is implicit: the fluid never gets colder than the formation, and reaches it
+    for (const auto& pt : r.profile) {
+        BOOST_CHECK_GE(pt.temperature, opt.heatLoss.surfaceTemperature + opt.heatLoss.gradient * pt.tvd - 1e-3);
+    }
+    BOOST_CHECK_SMALL(r.surfaceTemperature - opt.heatLoss.surfaceTemperature, 0.1);
+}
+
+BOOST_AUTO_TEST_CASE(SteamCondensesInTheInjector)
+{
+    const Scalar H = 800.0;
+    const Scalar pRes = 40 * bar;
+    Options opt;
+    opt.heatLoss.coefficient = 15.0;
+    opt.heatLoss.surfaceTemperature = celsius(15.0);
+    opt.heatLoss.gradient = 0.03;
+    const std::vector<Perf> perf = {Perf{H, pRes, 0, 0, 1.0e-6}};
+    const Well well(Geometry::vertical(H, 0.2), perf, opt);
+    const auto r = well.solveInjector(0.2, celsius(300.0), /*vapour=*/true);
+    BOOST_REQUIRE(r.flowing);
+    BOOST_REQUIRE(r.phaseChangeMd);
+    std::cout << "steam injector with heat loss: surface " << r.surfacePressure / bar << " bar, BHP "
+              << r.bottomHolePressure / bar << " bar, condensation starts at md " << *r.phaseChangeMd
+              << " m, bottom quality " << r.profile.back().steamQuality << ", loss " << integratedHeatLoss(r) / 1e3
+              << " kW\n";
+    printProfile(r, 20);
+    BOOST_CHECK_GT(*r.phaseChangeMd, 0.0);
+    BOOST_CHECK_LT(*r.phaseChangeMd, H);
+    BOOST_CHECK_LT(r.profile.back().steamQuality, 0.9);
+    BOOST_CHECK_EQUAL(r.profile.front().region, 2);
+    BOOST_CHECK_EQUAL(r.profile.back().region, 1);
+    BOOST_CHECK_CLOSE(r.perforationRate[0], r.massFlow, 1e-6);
+    // downward: the quality never increases, the temperature of the wet steam is the saturation temperature
+    for (std::size_t i = 0; i + 1 < r.profile.size(); ++i) {
+        BOOST_CHECK_LE(r.profile[i + 1].steamQuality, r.profile[i].steamQuality + 1e-12);
+        if (r.profile[i + 1].region == 1) {
+            BOOST_CHECK_SMALL(r.profile[i + 1].temperature - Flash::saturationTemperature(r.profile[i + 1].pressure),
+                              0.05);
+        }
+    }
+    // the energy lost by the fluid is the heat loss
+    const Scalar dE = r.massFlow * (totalEnergy(r.profile.front()) - totalEnergy(r.profile.back()));
+    BOOST_CHECK_SMALL(dE - integratedHeatLoss(r), 0.02 * integratedHeatLoss(r));
+}
+
+BOOST_AUTO_TEST_CASE(DriftFluxSlip)
+{
+    const Scalar H = 1500.0;
+    const Scalar pRes = 150 * bar;
+    const Scalar hRes = Raw::initialEnthalpy(pRes, celsius(300.0), 0.0);
+    const std::vector<Perf> perf = {Perf{H, pRes, 2e-6, hRes, 0.0}};
+    Options homogeneous;
+    Options noSlip;   // drift flux with C0 = 1 and no drift velocity is the homogeneous model
+    noSlip.slip.driftFlux = true;
+    noSlip.slip.distributionParameter = 1.0;
+    noSlip.slip.driftCoefficient = 0.0;
+    Options slip;
+    slip.slip.driftFlux = true;
+    const auto rh = Well(Geometry::vertical(H, 0.2), perf, homogeneous).solveProducer(40 * bar);
+    const auto rn = Well(Geometry::vertical(H, 0.2), perf, noSlip).solveProducer(40 * bar);
+    const auto rs = Well(Geometry::vertical(H, 0.2), perf, slip).solveProducer(40 * bar);
+    BOOST_REQUIRE(rh.flowing && rn.flowing && rs.flowing);
+    BOOST_CHECK_CLOSE(rn.bottomHolePressure, rh.bottomHolePressure, 1e-8);
+    BOOST_CHECK_CLOSE(rn.massFlow, rh.massFlow, 1e-8);
+    std::cout << "producer, homogeneous: BHP " << rh.bottomHolePressure / bar << " bar, " << rh.massFlow
+              << " kg/s, void at the surface " << rh.profile.front().voidFraction << "\n";
+    std::cout << "producer, drift flux:  BHP " << rs.bottomHolePressure / bar << " bar, " << rs.massFlow
+              << " kg/s, void at the surface " << rs.profile.front().voidFraction << "\n";
+    // the gas rises faster than the liquid: less gas in the pipe and a heavier column
+    BOOST_CHECK_GT(rs.bottomHolePressure, rh.bottomHolePressure);
+    BOOST_CHECK_LT(rs.profile.front().voidFraction,
+                   Fluid::state(rs.profile.front().pressure, rs.profile.front().enthalpy).voidFraction);
+    // every two-phase point follows the drift-flux relation
+    int twoPhase = 0;
+    for (const auto& pt : rs.profile) {
+        if (pt.region == 1) {
+            ++twoPhase;
+            BOOST_CHECK_CLOSE(pt.voidFraction, driftFluxVoid(pt, 0.2, 1.2, +1.0), 1e-8);
+            const Scalar rhoM = pt.voidFraction * Fluid::state(pt.pressure, pt.enthalpy).densityVapor
+                + (1.0 - pt.voidFraction) * Fluid::state(pt.pressure, pt.enthalpy).densityLiquid;
+            BOOST_CHECK_CLOSE(pt.density, rhoM, 1e-8);
+        }
+        else {
+            BOOST_CHECK_EQUAL(pt.voidFraction, pt.region == 0 ? 0.0 : 1.0);
+        }
+    }
+    BOOST_CHECK_GT(twoPhase, 10);
+    // energy is still conserved with the kinetic energy of the two velocities
+    const Scalar E0 = totalEnergy(rs.profile.back());
+    for (const auto& pt : rs.profile) {
+        BOOST_CHECK_SMALL(totalEnergy(pt) - E0, 2.0);
+    }
+
+    // the same relation in a downward flow: the drift velocity changes sign
+    Options inj;
+    inj.slip.driftFlux = true;
+    inj.heatLoss.coefficient = 15.0;
+    const Well injector(Geometry::vertical(800.0, 0.2), {Perf{800.0, 40 * bar, 0, 0, 1.0e-6}}, inj);
+    const auto ri = injector.solveInjector(0.2, celsius(300.0), true);
+    int wet = 0;
+    for (const auto& pt : ri.profile) {
+        if (pt.region == 1) {
+            ++wet;
+            BOOST_CHECK_CLOSE(pt.voidFraction, driftFluxVoid(pt, 0.2, 1.2, -1.0), 1e-8);
+        }
+    }
+    BOOST_CHECK_GT(wet, 5);
 }
