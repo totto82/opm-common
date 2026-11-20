@@ -183,3 +183,43 @@ BOOST_AUTO_TEST_CASE(SaturationData)
     BOOST_CHECK_CLOSE(ph.saturatedVaporEnthalpy(Eval(p20)).value() - ph.saturatedLiquidEnthalpy(Eval(p20)).value(),
                       1.54e5, 5.0);
 }
+
+// reference values from CoolProp 8.0.0 with the reference state of the tables (h = 0 at 288.71 K, 0.101325 MPa),
+// computed with set_reference_state('CO2', 288.71, Dmolar(T, 101325), 0, 0)
+BOOST_AUTO_TEST_CASE(SaturationDataAgainstCoolProp)
+{
+    const auto& ph = Opm::CO2PHTables::instance();
+    // p, Tsat, hl, hv, rho_l, rho_v
+    const Scalar ref[][6] = {
+        {4500000.0, 283.1304412786, -272176.024458, -74947.360255, 861.26502924, 135.06760346},
+        {5000000.0, 287.4339238106, -259986.102691, -80194.642927, 827.31622137, 156.67341239},
+        {6000000.0, 295.1279009918, -235005.658280, -94531.862640, 751.03344516, 210.88242841},
+        {7000000.0, 301.8325152968, -203971.000679, -120938.963654, 638.30804205, 304.03244810},
+        {7350000.0, 303.9673317272, -180519.787065, -148578.105996, 535.11499890, 401.53478766},
+    };
+    for (const auto& r : ref) {
+        const Eval p(r[0]);
+        BOOST_CHECK_SMALL(ph.saturationTemperature(p).value() - r[1], 1.0e-4);
+        BOOST_CHECK_SMALL(ph.saturatedLiquidEnthalpy(p).value() - r[2], 0.5);
+        BOOST_CHECK_SMALL(ph.saturatedVaporEnthalpy(p).value() - r[3], 0.5);
+        BOOST_CHECK_CLOSE(ph.saturatedLiquidDensity(p).value(), r[4], 1.0e-4);
+        BOOST_CHECK_CLOSE(ph.saturatedVaporDensity(p).value(), r[5], 1.0e-4);
+    }
+    BOOST_CHECK_CLOSE(ph.criticalPressure(), 7377298.373, 1.0e-6);
+    BOOST_CHECK_CLOSE(ph.criticalTemperature(), 304.1282, 1.0e-5);
+
+    // the single-phase branches meet the saturation data at the edges of the two-phase region
+    for (const auto& r : ref) {
+        const double p = std::min(r[0], ph.maxDomePressure());
+        const Eval pe(p);
+        const Scalar hl = ph.saturatedLiquidEnthalpy(pe).value();
+        const Scalar hv = ph.saturatedVaporEnthalpy(pe).value();
+        const Scalar eps = 1.0;   // J/kg
+        // the single-phase tables are resampled from the 0.2 MPa pressure columns of the p-h tables, which limits
+        // how well they meet the saturation data near the critical point (0.1% at 7 MPa)
+        BOOST_CHECK_CLOSE(ph.density(pe, Eval(hl - eps)).value(), ph.saturatedLiquidDensity(pe).value(), 0.2);
+        BOOST_CHECK_CLOSE(ph.density(pe, Eval(hv + eps)).value(), ph.saturatedVaporDensity(pe).value(), 0.2);
+        BOOST_CHECK_SMALL(ph.temperature(pe, Eval(hl - eps)).value() - ph.saturationTemperature(pe).value(), 1.0e-3);
+        BOOST_CHECK_SMALL(ph.temperature(pe, Eval(hv + eps)).value() - ph.saturationTemperature(pe).value(), 1.0e-3);
+    }
+}
