@@ -751,6 +751,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_water_pvt_regions.cpp
   tests/material/test_waterphflash.cpp
   tests/material/test_tabulatedsteamprovider.cpp
+  tests/material/test_wellbore.cpp
   tests/material/test_co2brineprovider.cpp
   tests/material/test_co2ph.cpp
   tests/material/test_co2storefluidsystem.cpp
@@ -1431,6 +1432,8 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/constraintsolvers/SteamProviderState.hpp
   opm/material/constraintsolvers/TabulatedSteamPressureEnthalpyProvider.hpp
   opm/material/constraintsolvers/SteamPressureEnthalpyProvider.hpp
+  opm/material/wellbore/SteamWellFluid.hpp
+  opm/material/wellbore/WellBore.hpp
   opm/material/constraintsolvers/WaterPHFlash.hpp
   opm/material/densead/DynamicEvaluation.hpp
   opm/material/densead/Evaluation.hpp

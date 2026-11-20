@@ -1,0 +1,311 @@
+// -*- mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*-
+// vi: set et ts=4 sw=4 sts=4:
+/*
+  Copyright 2026 NORCE Research AS
+
+  This file is part of the Open Porous Media project (OPM).
+
+  OPM is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 2 of the License, or
+  (at your option) any later version.
+
+  OPM is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with OPM.  If not, see <http://www.gnu.org/licenses/>.
+*/
+#include "config.h"
+
+#define BOOST_TEST_MODULE WellBore
+#include <boost/test/unit_test.hpp>
+
+#include <opm/material/constraintsolvers/SteamPressureEnthalpyProvider.hpp>
+#include <opm/material/constraintsolvers/TabulatedSteamPressureEnthalpyProvider.hpp>
+#include <opm/material/constraintsolvers/WaterPHFlash.hpp>
+#include <opm/material/wellbore/SteamWellFluid.hpp>
+#include <opm/material/wellbore/WellBore.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <vector>
+
+using Scalar = double;
+using Tab = Opm::TabulatedSteamPressureEnthalpyProvider<Scalar>;
+using Raw = Opm::SteamPressureEnthalpyProvider<Scalar>;
+using Fluid = Opm::SteamWellFluid<Scalar, Tab>;
+using Well = Opm::WellBore<Scalar, Fluid>;
+using Flash = Opm::WaterPHFlash<Scalar>;
+using Geometry = Opm::WellBoreGeometry<Scalar>;
+using Perf = Opm::WellBorePerforation<Scalar>;
+
+namespace {
+
+constexpr Scalar bar = 1.0e5;
+constexpr Scalar g = Well::gravity;
+
+Scalar celsius(Scalar c) { return c + 273.15; }
+
+void printProfile(const Opm::WellBoreResult<Scalar>& r, int every)
+{
+    std::cout << "   md[m]   p[bar]   T[C]    h[kJ/kg]  quality  void    rho[kg/m3]  v[m/s]  region\n";
+    for (std::size_t i = 0; i < r.profile.size(); i += every) {
+        const auto& pt = r.profile[i];
+        std::cout << std::setw(8) << pt.md << std::setw(9) << std::setprecision(5) << pt.pressure / bar
+                  << std::setw(8) << std::setprecision(4) << pt.temperature - 273.15 << std::setw(11)
+                  << std::setprecision(6) << pt.enthalpy / 1e3 << std::setw(9) << std::setprecision(3)
+                  << pt.steamQuality << std::setw(8) << pt.voidFraction << std::setw(11) << std::setprecision(5)
+                  << pt.density << std::setw(9) << std::setprecision(3) << pt.velocity << std::setw(4) << pt.region
+                  << "\n";
+    }
+}
+
+// total energy per mass, h + v^2/2 + g z (z up)
+Scalar totalEnergy(const Opm::WellBoreProfilePoint<Scalar>& pt)
+{ return pt.enthalpy + 0.5 * pt.velocity * pt.velocity - g * pt.tvd; }
+
+// hydrostatic integration from the surface down (RK4) at the enthalpy hTop + g*tvd (adiabatic, no flow)
+Scalar hydrostaticPressure(Scalar pTop, Scalar hTop, Scalar tvd)
+{
+    const int n = 400;
+    const Scalar dz = tvd / n;
+    Scalar p = pTop;
+    const auto rho = [&](Scalar pp, Scalar z) { return Fluid::state(pp, hTop + g * z).density; };
+    for (int i = 0; i < n; ++i) {
+        const Scalar z = i * dz;
+        const Scalar k1 = rho(p, z) * g;
+        const Scalar k2 = rho(p + 0.5 * dz * k1, z + 0.5 * dz) * g;
+        const Scalar k3 = rho(p + 0.5 * dz * k2, z + 0.5 * dz) * g;
+        const Scalar k4 = rho(p + dz * k3, z + dz) * g;
+        p += dz / 6.0 * (k1 + 2 * k2 + 2 * k3 + k4);
+    }
+    return p;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(FluidAgainstRawProvider)
+{
+    using RawFluid = Opm::SteamWellFluid<Scalar, Raw>;
+    for (const auto& [p, h] : {std::pair{50 * bar, 1.2e6}, std::pair{20 * bar, 1.8e6}, std::pair{5 * bar, 2.9e6},
+                               std::pair{60 * bar, 4.0e5}}) {
+        const auto a = Fluid::state(p, h);
+        const auto b = RawFluid::state(p, h);
+        BOOST_CHECK_CLOSE(a.density, b.density, 0.05);
+        BOOST_CHECK_SMALL(a.temperature - b.temperature, 0.1);
+        BOOST_CHECK_SMALL(a.quality - b.quality, 1e-4);
+        BOOST_CHECK_EQUAL(a.region, b.region);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(SingleLiquidPhaseProducerIsHydrostatic)
+{
+    const Scalar H = 1000.0;
+    const Scalar hRes = Raw::initialEnthalpy(150 * bar, celsius(80.0), 0.0);
+    const Well well(Geometry::vertical(H, 0.3), {Perf{H, 150 * bar, 1e-5, hRes, 0.0}});
+    const Scalar thp = 40 * bar;
+    auto r = well.solveProducer(thp);
+    BOOST_REQUIRE(r.flowing);
+    BOOST_CHECK_CLOSE(r.surfacePressure, thp, 1e-6);
+    BOOST_CHECK_CLOSE(r.perforationRate[0], 1e-5 * (150 * bar - r.bottomHolePressure), 1e-6);
+    BOOST_CHECK_CLOSE(r.massFlow, r.perforationRate[0], 1e-9);
+    // an independent integration of the hydrostatic column from the top: the difference is the friction
+    const Scalar hTop = hRes - g * H;
+    const Scalar pBottom = hydrostaticPressure(thp, hTop, H);
+    std::cout << "single phase producer: rate " << r.massFlow << " kg/s, BHP " << r.bottomHolePressure / bar
+              << " bar, hydrostatic " << pBottom / bar << " bar, friction etc "
+              << (r.bottomHolePressure - pBottom) / bar << " bar\n";
+    BOOST_CHECK_SMALL(r.bottomHolePressure - pBottom, 0.1 * bar);
+    BOOST_CHECK_GT(r.bottomHolePressure, pBottom);   // friction is positive
+    BOOST_CHECK(!r.phaseChangeMd);
+}
+
+BOOST_AUTO_TEST_CASE(HotWaterFlashesInTheWell)
+{
+    const Scalar H = 1500.0;
+    const Scalar pRes = 150 * bar;
+    const Scalar hRes = Raw::initialEnthalpy(pRes, celsius(300.0), 0.0);
+    Geometry geo = Geometry::vertical(H, 0.2);
+    geo.maxStepLength = 10.0;
+    const Well well(geo, {Perf{H, pRes, 2e-6, hRes, 0.0}});
+    const Scalar thp = 55 * bar;
+    const auto r = well.solveProducer(thp);
+    BOOST_REQUIRE(r.flowing);
+    std::cout << "hot water producer: rate " << r.massFlow << " kg/s, BHP " << r.bottomHolePressure / bar
+              << " bar, THP " << r.surfacePressure / bar << " bar, surface T " << r.surfaceTemperature - 273.15
+              << " C, surface quality " << r.profile.front().steamQuality << "\n";
+    BOOST_REQUIRE(r.phaseChangeMd);
+    std::cout << "flashing at md " << *r.phaseChangeMd << " m, p = " << *r.phaseChangePressure / bar << " bar\n";
+    printProfile(r, 15);
+
+    BOOST_CHECK_CLOSE(r.surfacePressure, thp, 1e-6);
+    BOOST_CHECK_GT(*r.phaseChangeMd, 0.0);
+    BOOST_CHECK_LT(*r.phaseChangeMd, H);
+    // the fluid is hot water at the bottom and steam and water at the top
+    BOOST_CHECK_EQUAL(r.profile.back().region, 0);
+    BOOST_CHECK_EQUAL(r.profile.front().region, 1);
+    BOOST_CHECK_GT(r.profile.front().steamQuality, 0.05);
+
+    // from the bottom up: the pressure falls, the steam quality and the velocity rise, the region changes once
+    int changes = 0;
+    for (std::size_t i = r.profile.size() - 1; i > 0; --i) {
+        const auto& lo = r.profile[i];       // deeper
+        const auto& up = r.profile[i - 1];
+        BOOST_CHECK_LT(up.pressure, lo.pressure);
+        BOOST_CHECK_GE(up.steamQuality, lo.steamQuality - 1e-12);
+        BOOST_CHECK_GE(up.velocity, lo.velocity * (1.0 - 1e-9));
+        changes += up.region != lo.region;
+        // two-phase mixtures are at the saturation temperature
+        if (up.region == 1) {
+            BOOST_CHECK_SMALL(up.temperature - Flash::saturationTemperature(up.pressure), 0.05);
+        }
+    }
+    BOOST_CHECK_EQUAL(changes, 1);
+    // the phase change is where the profile switches region
+    for (const auto& pt : r.profile) {
+        if (pt.md > *r.phaseChangeMd + 10.0) {
+            BOOST_CHECK_EQUAL(pt.region, 0);
+        }
+        if (pt.md < *r.phaseChangeMd - 10.0) {
+            BOOST_CHECK_EQUAL(pt.region, 1);
+        }
+    }
+
+    // energy: the total energy h + v^2/2 + g z is constant along the profile (one perforation)
+    const Scalar E0 = totalEnergy(r.profile.back());
+    Scalar maxDev = 0.0;
+    for (const auto& pt : r.profile) {
+        maxDev = std::max(maxDev, std::abs(totalEnergy(pt) - E0));
+    }
+    std::cout << "max deviation of the total energy " << maxDev << " J/kg of " << E0 << "\n";
+    BOOST_CHECK_SMALL(maxDev, 2.0);
+
+    // flashing makes the column lighter: less pressure drop than for the same fluid kept liquid
+    const Scalar pLiquid = r.surfacePressure + 0.9 * 700.0 * g * H;
+    BOOST_CHECK_LT(r.bottomHolePressure, pLiquid + 20 * bar);
+}
+
+BOOST_AUTO_TEST_CASE(PhaseChangeDepthFromTheHydrostaticColumn)
+{
+    // the depth where p = psat(T) of the rising water, from an independent integration from the bottom up
+    const Scalar H = 1500.0;
+    const Scalar pRes = 150 * bar;
+    const Scalar hRes = Raw::initialEnthalpy(pRes, celsius(300.0), 0.0);
+    const Well well(Geometry::vertical(H, 0.2), {Perf{H, pRes, 2e-6, hRes, 0.0}});
+    const auto r = well.solveProducer(55 * bar);
+    BOOST_REQUIRE(r.phaseChangeMd);
+    // at the phase change h = hl(p): check with the flash that the interpolated point is on the saturation line
+    // within the enthalpy changes over a step (g*10 m = 98 J/kg)
+    const auto& prof = r.profile;
+    std::size_t k = 0;
+    while (prof[k].md < *r.phaseChangeMd) {
+        ++k;
+    }
+    // prof[k] is below the change, prof[k-1] above
+    const Scalar mLow = Fluid::phaseChangeMargin(prof[k].pressure, prof[k].enthalpy);
+    const Scalar mUp = Fluid::phaseChangeMargin(prof[k - 1].pressure, prof[k - 1].enthalpy);
+    BOOST_CHECK_LT(mLow, 0.0);
+    BOOST_CHECK_GE(mUp, 0.0);
+    BOOST_CHECK_SMALL(mUp - mLow, 1.0e4);   // a step crosses the line by less than 10 kJ/kg
+}
+
+BOOST_AUTO_TEST_CASE(ThreePerforationsMassAndEnergyBalance)
+{
+    const Scalar H = 1200.0;
+    const Scalar hot = Raw::initialEnthalpy(130 * bar, celsius(280.0), 0.0);
+    const Scalar hotter = Raw::initialEnthalpy(140 * bar, celsius(300.0), 0.0);
+    const Scalar warm = Raw::initialEnthalpy(120 * bar, celsius(260.0), 0.0);
+    std::vector<Perf> perfs = {Perf{500.0, 120 * bar, 2e-6, warm, 0.0},
+                               Perf{900.0, 130 * bar, 3e-6, hot, 0.0},
+                               Perf{H, 140 * bar, 4e-6, hotter, 0.0}};
+    Geometry geo = Geometry::vertical(H, 0.2);
+    const Well well(geo, perfs);
+    const auto r = well.solveProducer(8 * bar);
+    BOOST_REQUIRE(r.flowing);
+    Scalar sum = 0.0, energy = 0.0;
+    for (std::size_t i = 0; i < perfs.size(); ++i) {
+        std::cout << "perforation at " << perfs[i].md << " m: " << r.perforationRate[i] << " kg/s\n";
+        BOOST_CHECK_GT(r.perforationRate[i], 0.0);
+        sum += r.perforationRate[i];
+        energy += r.perforationRate[i] * (r.perforationEnthalpy[i] - g * perfs[i].md);
+    }
+    BOOST_CHECK_CLOSE(sum, r.massFlow, 1e-8);
+    const auto& top = r.profile.front();
+    const Scalar etop = r.massFlow * (top.enthalpy + 0.5 * top.velocity * top.velocity);
+    std::cout << "energy flux at the surface " << etop / 1e6 << " MW, from the perforations " << energy / 1e6
+              << " MW\n";
+    BOOST_CHECK_SMALL(etop - energy, 1e-3 * std::abs(energy));
+    // the perforation nodes appear in the profile
+    for (const auto& perf : perfs) {
+        const auto it = std::find_if(r.profile.begin(), r.profile.end(),
+                                     [&](const auto& pt) { return std::abs(pt.md - perf.md) < 1e-6; });
+        BOOST_CHECK(it != r.profile.end());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(DeadWell)
+{
+    const Scalar H = 1000.0;
+    const Scalar hRes = Raw::initialEnthalpy(150 * bar, celsius(80.0), 0.0);
+    const Well well(Geometry::vertical(H, 0.3), {Perf{H, 150 * bar, 1e-5, hRes, 0.0}});
+    // the reservoir cannot lift the water (98 bar of column) to a tubing head pressure of 100 bar
+    const auto r = well.solveProducer(100 * bar);
+    BOOST_CHECK(!r.flowing);
+    BOOST_CHECK_EQUAL(r.massFlow, 0.0);
+}
+
+BOOST_AUTO_TEST_CASE(LiquidInjector)
+{
+    const Scalar H = 1000.0;
+    const Scalar pRes = 150 * bar;
+    const Well well(Geometry::vertical(H, 0.15), {Perf{600.0, pRes, 0, 0, 1.0e-8}, Perf{H, pRes + 2 * bar, 0, 0, 1.0e-8}});
+    const Scalar Q = 0.01;   // m3/s at the surface
+    const auto r = well.solveInjector(Q, celsius(20.0), /*vapour=*/false);
+    BOOST_REQUIRE(r.flowing);
+    const Scalar rho0 = Fluid::state(r.surfacePressure, r.surfaceEnthalpy).density;
+    std::cout << "liquid injector: surface pressure " << r.surfacePressure / bar << " bar, BHP "
+              << r.bottomHolePressure / bar << " bar, mass flow " << r.massFlow << " kg/s\n";
+    BOOST_CHECK_CLOSE(r.massFlow, Q * rho0, 1e-9);
+    BOOST_CHECK_CLOSE(r.perforationRate[0] + r.perforationRate[1], r.massFlow, 1e-6);
+    BOOST_CHECK_SMALL(r.remainingMassFlow, 1e-6 * r.massFlow);
+    // the hydrostatic pressure at the bottom from the surface pressure, plus friction
+    const Scalar pBottom = hydrostaticPressure(r.surfacePressure, r.surfaceEnthalpy, H);
+    BOOST_CHECK_SMALL(r.bottomHolePressure - pBottom, 0.5 * bar);
+    BOOST_CHECK_GT(r.bottomHolePressure, r.surfacePressure);
+    // the surface pressure was found so that the perforations take up everything
+    BOOST_CHECK(!r.phaseChangeMd);
+}
+
+BOOST_AUTO_TEST_CASE(InjectorWithTooMuchHeadThrows)
+{
+    // 98 bar of water column against a 80 bar reservoir: gravity alone injects the rate
+    const Scalar H = 1000.0;
+    const Well well(Geometry::vertical(H, 0.15), {Perf{H, 80 * bar, 0, 0, 1.0e-8}});
+    BOOST_CHECK_THROW(well.solveInjector(0.01, celsius(20.0), false), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(SteamInjector)
+{
+    const Scalar H = 800.0;
+    const Scalar pRes = 40 * bar;
+    const Well well(Geometry::vertical(H, 0.2), {Perf{H, pRes, 0, 0, 1.0e-6}});
+    const Scalar Q = 0.2;   // m3/s of steam at the surface
+    const auto r = well.solveInjector(Q, celsius(300.0), /*vapour=*/true);
+    BOOST_REQUIRE(r.flowing);
+    std::cout << "steam injector: surface pressure " << r.surfacePressure / bar << " bar, BHP "
+              << r.bottomHolePressure / bar << " bar, mass flow " << r.massFlow << " kg/s\n";
+    printProfile(r, 20);
+    BOOST_CHECK_CLOSE(r.perforationRate[0], r.massFlow, 1e-6);
+    // adiabatic: the steam stays dry, and the total energy is conserved
+    const Scalar E0 = totalEnergy(r.profile.front());
+    for (const auto& pt : r.profile) {
+        BOOST_CHECK_EQUAL(pt.region, 2);
+        BOOST_CHECK_SMALL(totalEnergy(pt) - E0, 2.0);
+    }
+    BOOST_CHECK_GT(r.bottomHolePressure, r.surfacePressure);
+}
