@@ -191,6 +191,10 @@ struct WellBoreResult
     std::optional<Scalar> phaseChangePressure;
     //! injector: mass flow that was not taken up by the perforations (zero at the solution)
     Scalar remainingMassFlow{0};
+    //! injector: false if the perforations take more than the specified rate even at the lowest surface pressure
+    //! (the weight of the fluid column alone is enough; there is no choke in the model). The result is then the
+    //! state at the lowest surface pressure.
+    bool rateReached{true};
 };
 
 template <class Scalar, class Fluid>
@@ -341,7 +345,8 @@ public:
      * The mass rate is the volume rate times the density at the surface pressure, so that for
      * steam the problem can have several solutions: one at a very low surface pressure, where the
      * little steam condenses and fills the well with water, and the solutions where the steam reaches
-     * the reservoir. The solution with the highest surface pressure is taken.
+     * the reservoir. The solution with the highest surface pressure is taken. If the perforations take more than
+     * the rate even at the lowest surface pressure, the result is that state with rateReached = false.
      */
     Result solveInjector(Scalar surfaceVolumeRate, Scalar temperature, const Stream& stream) const
     {
@@ -362,8 +367,10 @@ public:
         Scalar prev = Fluid::minPressure() * 1.05;
         auto fPrev = remaining(prev);
         if (fPrev && *fPrev <= 0.0) {
-            throw std::runtime_error("WellBore: the perforations take the injection rate even at the lowest "
-                                     "surface pressure (the weight of the fluid column is enough)");
+            // the weight of the fluid column alone injects more than the rate, there is no choke in the model
+            Result r = injectorAt(prev, surfaceVolumeRate, temperature, stream, true);
+            r.rateReached = false;
+            return r;
         }
         const Scalar pMax = Fluid::maxPressure();
         // the remaining flow falls through zero where the surface pressure is right; only two
@@ -659,8 +666,13 @@ private:
             Scalar pb = p;
             Scalar hb = h;
             if (mdot <= 0.0) {
-                // no flow: a static column, in thermal equilibrium with the formation if the well loses heat
-                for (int it = 0; it < 5; ++it) {
+                // no flow: a static column, in thermal equilibrium with the formation if the well loses heat.
+                // Without heat loss it is the limit of a vanishing flow: the enthalpy follows the potential energy
+                // (a jump at zero flow would give the well a spurious solution there).
+                if (ua <= 0.0) {
+                    hb = h - gravity * rise;
+                }
+                for (int it = 0; it < 10; ++it) {
                     if (ua > 0.0) {
                         hb = Fluid::equilibriumEnthalpy(pb, ambientTemperature_(tvdEnd), z);
                     }

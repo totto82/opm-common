@@ -281,12 +281,19 @@ BOOST_AUTO_TEST_CASE(LiquidInjector)
     BOOST_CHECK(!r.phaseChangeMd);
 }
 
-BOOST_AUTO_TEST_CASE(InjectorWithTooMuchHeadThrows)
+BOOST_AUTO_TEST_CASE(InjectorWithTooMuchHeadSaysSo)
 {
-    // 98 bar of water column against a 80 bar reservoir: gravity alone injects the rate
+    // 98 bar of water column against a 80 bar reservoir: gravity alone injects more than the rate (no choke)
     const Scalar H = 1000.0;
     const Well well(Geometry::vertical(H, 0.15), {Perf{H, 80 * bar, 0, 0, 1.0e-8}});
-    BOOST_CHECK_THROW(well.solveInjector(0.01, celsius(20.0), false), std::runtime_error);
+    const auto r = well.solveInjector(0.01, celsius(20.0), false);
+    BOOST_CHECK(!r.rateReached);
+    BOOST_CHECK_LT(r.surfacePressure, 1e3);                      // the lowest surface pressure
+    BOOST_CHECK_GT(r.perforationRate[0], r.massFlow);              // it takes more than the rate
+    BOOST_CHECK_LT(r.remainingMassFlow, 0.0);
+    // a well that can hold the rate reaches it
+    const Well other(Geometry::vertical(H, 0.15), {Perf{H, 150 * bar, 0, 0, 1.0e-8}});
+    BOOST_CHECK(other.solveInjector(0.01, celsius(20.0), false).rateReached);
 }
 
 BOOST_AUTO_TEST_CASE(SteamInjector)
@@ -544,4 +551,29 @@ BOOST_AUTO_TEST_CASE(DriftFluxSlip)
         }
     }
     BOOST_CHECK_GT(wet, 5);
+}
+
+BOOST_AUTO_TEST_CASE(ProducerNearTheFlowThreshold)
+{
+    // a reservoir pressure slightly below what is needed to lift the fluid gives a dead well, and the rate
+    // grows continuously from zero as the pressure rises above the threshold (no jump at zero flow)
+    const Scalar H = 1500.0;
+    Scalar previous = 0.0;
+    int flowing = 0;
+    for (Scalar pr = 134.0; pr <= 140.0; pr += 0.25) {
+        const Scalar hRes = Raw::initialEnthalpy(pr * bar, celsius(300.0), 0.0);
+        const Well well(Geometry::vertical(H, 0.2), {Perf{H, pr * bar, 2e-4, hRes, 0.0}});
+        const auto r = well.solveProducer(55 * bar);
+        BOOST_CHECK_GE(r.massFlow, previous - 1e-9);
+        if (r.flowing) {
+            ++flowing;
+            BOOST_CHECK_CLOSE(r.surfacePressure, 55 * bar, 1e-6);
+        }
+        else {
+            BOOST_CHECK_EQUAL(r.massFlow, 0.0);
+        }
+        previous = r.massFlow;
+    }
+    BOOST_CHECK_GT(flowing, 5);
+    BOOST_CHECK_LT(flowing, 24);
 }
