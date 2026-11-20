@@ -32,6 +32,7 @@
 #include <opm/material/fluidsystems/SteamFluidSystem.hpp>
 #include <opm/material/wellbore/WellBore.hpp>
 
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -47,6 +48,12 @@ class SteamWellFluid
     static constexpr unsigned waterPhaseIdx = FluidSystem::waterPhaseIdx;
 
 public:
+    //! one component
+    static constexpr std::size_t numComponents = 1;
+    using Composition = std::array<Scalar, 1>;
+    //! what is injected: steam (true) or liquid water (false)
+    using Stream = bool;
+
     struct State
     {
         Scalar temperature;
@@ -62,6 +69,8 @@ public:
 
     static Scalar minPressure() { return Provider::minPressure(); }
     static Scalar maxPressure() { return Provider::maxPressure(); }
+
+    static State state(Scalar p, Scalar h, const Composition&) { return state(p, h); }
 
     //! Properties of the fluid at (p, h). Throws std::invalid_argument outside the validity range.
     static State state(Scalar p, Scalar h)
@@ -103,6 +112,15 @@ public:
 
     static Scalar injectionEnthalpy(Scalar p, Scalar T, bool vapour)
     { return Provider::injectionEnthalpy(vapour ? gasPhaseIdx : waterPhaseIdx, p, T); }
+
+    static Composition injectionComposition(bool) { return {1.0}; }
+
+    //! water at rest at temperature T: liquid (at the saturation temperature at most)
+    static Scalar equilibriumEnthalpy(Scalar p, Scalar T, const Composition&)
+    { return injectionEnthalpy(p, T, false); }
+
+    static Scalar phaseChangeMargin(Scalar p, Scalar h, const Composition&, int boundary)
+    { return phaseChangeMargin(p, h, boundary); }
 
     //! Corey relative permeabilities of the reservoir cell
     struct RelativePermeability

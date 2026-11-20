@@ -70,12 +70,16 @@
  * inflow performance curve and the outflow curve intersect twice.
  *
  * The fluid is a class with
+ *   static constexpr std::size_t numComponents; using Composition = std::array<Scalar, numComponents>;
+ *   using Stream = ...;   // what is injected (the phase of the injected steam, or its composition)
  *   struct State { temperature, density (no slip), viscosity, quality (steam mass fraction), voidFraction (no slip),
  *                  densityLiquid, densityVapor, surfaceTension; int region; };
- *   static State state(Scalar p, Scalar h);                  // throws if (p,h) is not valid
- *   static Scalar phaseChangeMargin(Scalar p, Scalar h, int boundary);
+ *   static State state(Scalar p, Scalar h, const Composition& z);   // throws if (p,h,z) is not valid
+ *   static Scalar phaseChangeMargin(Scalar p, Scalar h, const Composition& z, int boundary);   // optional
  *                           // changes sign at the boundary between the regions boundary and boundary + 1
- *   static Scalar injectionEnthalpy(Scalar p, Scalar T, bool vapour);
+ *   static Scalar injectionEnthalpy(Scalar p, Scalar T, const Stream&);
+ *   static Composition injectionComposition(const Stream&);
+ *   static Scalar equilibriumEnthalpy(Scalar p, Scalar T, const Composition&);   // fluid at rest at temperature T
  *   static Scalar minPressure(); static Scalar maxPressure();
  * see Opm::SteamWellFluid.
  */
@@ -83,6 +87,7 @@
 #define OPM_WELL_BORE_HPP
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -137,7 +142,7 @@ struct WellBoreOptions
     } slip;
 };
 
-template <class Scalar>
+template <class Scalar, std::size_t numComponents = 1>
 struct WellBorePerforation
 {
     Scalar md{0};                //!< measured depth [m]
@@ -145,6 +150,8 @@ struct WellBorePerforation
     Scalar productivity{0};      //!< producer: mass rate per pressure difference [kg/(s Pa)]
     Scalar inflowEnthalpy{0};    //!< producer: enthalpy of the inflow [J/kg]
     Scalar injectivity{0};       //!< injector: volume rate per pressure difference [m3/(s Pa)]
+    //! producer: mass fractions of the components of the inflow
+    std::array<Scalar, numComponents> inflowComposition{};
 };
 
 template <class Scalar>
@@ -159,6 +166,7 @@ struct WellBoreProfilePoint
     Scalar velocity;       //!< total superficial velocity [m/s]
     Scalar kineticEnergy;  //!< kinetic energy of the flow per mass [J/kg]
     Scalar heatLossRate{0};//!< heat lost to the formation per length at this point [W/m]
+    std::vector<Scalar> composition;   //!< mass fractions of the components
     int region;
 };
 
@@ -190,7 +198,10 @@ class WellBore
 {
 public:
     using Geometry = WellBoreGeometry<Scalar>;
-    using Perforation = WellBorePerforation<Scalar>;
+    static constexpr std::size_t numComponents = Fluid::numComponents;
+    using Composition = std::array<Scalar, numComponents>;
+    using Stream = typename Fluid::Stream;
+    using Perforation = WellBorePerforation<Scalar, numComponents>;
     using Result = WellBoreResult<Scalar>;
     using ProfilePoint = WellBoreProfilePoint<Scalar>;
     using Options = WellBoreOptions<Scalar>;
@@ -324,20 +335,20 @@ public:
     }
 
     /*!
-     * \brief Injector with the given volume rate [m3/s] of the fluid at the injection temperature and
-     *        the surface pressure. The fluid is steam if vapour is set, otherwise liquid.
+     * \brief Injector with the given volume rate [m3/s] of the stream (steam or liquid for water,
+     *        a composition for CO2 and brine) at the injection temperature and the surface pressure.
      *
      * The mass rate is the volume rate times the density at the surface pressure, so that for
      * steam the problem can have several solutions: one at a very low surface pressure, where the
      * little steam condenses and fills the well with water, and the solutions where the steam reaches
      * the reservoir. The solution with the highest surface pressure is taken.
      */
-    Result solveInjector(Scalar surfaceVolumeRate, Scalar temperature, bool vapour) const
+    Result solveInjector(Scalar surfaceVolumeRate, Scalar temperature, const Stream& stream) const
     {
         // the remaining flow at the bottom; not valid if the march leaves the range of the fluid
         const auto remaining = [&](Scalar ps) -> std::optional<Scalar> {
             try {
-                return injectorAt(ps, surfaceVolumeRate, temperature, vapour, false).remainingMassFlow;
+                return injectorAt(ps, surfaceVolumeRate, temperature, stream, false).remainingMassFlow;
             }
             catch (const std::exception&) {
                 return std::nullopt;
@@ -378,7 +389,7 @@ public:
         // f decreases through zero: use the negated function so that brent_ sees an increasing one
         const auto g = [&](Scalar ps) { return -f(ps); };
         const Scalar ps = brent_(g, lower, upper, -fLower, -fUpper, 1e-10 * upper);
-        const Result r = injectorAt(ps, surfaceVolumeRate, temperature, vapour, true);
+        const Result r = injectorAt(ps, surfaceVolumeRate, temperature, stream, true);
         if (!(std::abs(r.remainingMassFlow) < 1e-6 * r.massFlow)) {
             throw std::runtime_error("WellBore: the injector solution is outside the validity range of the fluid");
         }
@@ -397,6 +408,7 @@ public:
 
         Scalar p = bottomPressure;
         Scalar h = 0.0;
+        Composition z{};
         Scalar mdot = 0.0;
         bool hDefined = false;
         const int last = static_cast<int>(nodes_.size()) - 1;
@@ -404,17 +416,27 @@ public:
             const Node& node = nodes_[k];
             if (k < last) {
                 const Node& below = nodes_[k + 1];
-                march_(p, h, mdot, below, node, below.diameter, below.roughness, record ? &prof : nullptr);
+                march_(p, h, z, mdot, below, node, below.diameter, below.roughness, record ? &prof : nullptr);
             }
             if (node.perforation >= 0) {
                 const auto& perf = perforations_[node.perforation];
                 const Scalar m = std::max(0.0, perf.productivity * (perf.pressure - p));
                 if (!hDefined) {
                     h = perf.inflowEnthalpy;   // nominal until there is flow
+                    z = perf.inflowComposition;
                     hDefined = true;
                 }
                 if (m > 0.0) {
-                    h = mdot > 0.0 ? (mdot * h + m * perf.inflowEnthalpy) / (mdot + m) : perf.inflowEnthalpy;
+                    if (mdot > 0.0) {
+                        h = (mdot * h + m * perf.inflowEnthalpy) / (mdot + m);
+                        for (std::size_t c = 0; c < numComponents; ++c) {
+                            z[c] = (mdot * z[c] + m * perf.inflowComposition[c]) / (mdot + m);
+                        }
+                    }
+                    else {
+                        h = perf.inflowEnthalpy;
+                        z = perf.inflowComposition;
+                    }
                     mdot += m;
                 }
                 r.perforationRate[node.perforation] = m;
@@ -424,7 +446,7 @@ public:
                 Scalar sinTheta, direction;
                 if (k > 0) { orientation_(nodes_[k], nodes_[k - 1], sinTheta, direction); }
                 else { orientation_(nodes_[1], nodes_[0], sinTheta, direction); }
-                prof.push_back(point_(node, p, h, mdot, sinTheta, direction));
+                prof.push_back(point_(node, p, h, z, mdot, sinTheta, direction));
             }
         }
         r.flowing = mdot > 0.0;
@@ -432,7 +454,7 @@ public:
         r.surfacePressure = p;
         r.massFlow = mdot;
         r.surfaceEnthalpy = h;
-        const auto s = Fluid::state(p, h);
+        const auto s = Fluid::state(p, h, z);
         r.surfaceTemperature = s.temperature;
         if (record) {
             r.profile.assign(prof.rbegin(), prof.rend());   // from the surface down
@@ -444,7 +466,7 @@ public:
     /*!
      * \brief March down from the surface with the given surface pressure.
      */
-    Result injectorAt(Scalar surfacePressure, Scalar volumeRate, Scalar temperature, bool vapour,
+    Result injectorAt(Scalar surfacePressure, Scalar volumeRate, Scalar temperature, const Stream& stream,
                       bool record) const
     {
         Result r;
@@ -453,8 +475,9 @@ public:
         std::vector<ProfilePoint> prof;
 
         Scalar p = surfacePressure;
-        Scalar h = Fluid::injectionEnthalpy(p, temperature, vapour);
-        const auto s0 = Fluid::state(p, h);
+        Scalar h = Fluid::injectionEnthalpy(p, temperature, stream);
+        const Composition z = Fluid::injectionComposition(stream);
+        const auto s0 = Fluid::state(p, h, z);
         Scalar mdot = volumeRate * s0.density;
         r.massFlow = mdot;
         r.surfaceEnthalpy = h;
@@ -465,18 +488,18 @@ public:
             const Node& node = nodes_[k];
             if (k > 0) {
                 const Node& above = nodes_[k - 1];
-                march_(p, h, mdot, above, node, node.diameter, node.roughness, record ? &prof : nullptr);
+                march_(p, h, z, mdot, above, node, node.diameter, node.roughness, record ? &prof : nullptr);
             }
             if (record) {
                 // the flow that arrives at the node
                 Scalar sinTheta, direction;
                 if (k > 0) { orientation_(nodes_[k - 1], nodes_[k], sinTheta, direction); }
                 else { orientation_(nodes_[0], nodes_[1], sinTheta, direction); }
-                prof.push_back(point_(node, p, h, mdot, sinTheta, direction));
+                prof.push_back(point_(node, p, h, z, mdot, sinTheta, direction));
             }
             if (node.perforation >= 0) {
                 const auto& perf = perforations_[node.perforation];
-                const auto s = Fluid::state(p, h);
+                const auto s = Fluid::state(p, h, z);
                 const Scalar out = perf.injectivity * s.density * std::max(0.0, p - perf.pressure);
                 r.perforationRate[node.perforation] = out;
                 r.perforationEnthalpy[node.perforation] = h;
@@ -572,15 +595,16 @@ private:
         direction = rise >= 0.0 ? 1.0 : -1.0;
     }
 
-    ProfilePoint point_(const Node& node, Scalar p, Scalar h, Scalar mdot, Scalar sinTheta, Scalar direction) const
+    ProfilePoint point_(const Node& node, Scalar p, Scalar h, const Composition& z, Scalar mdot, Scalar sinTheta,
+                        Scalar direction) const
     {
-        return pointAt_(node.md, node.tvd, p, h, mdot, node.diameter, sinTheta, direction);
+        return pointAt_(node.md, node.tvd, p, h, z, mdot, node.diameter, sinTheta, direction);
     }
 
-    ProfilePoint pointAt_(Scalar md, Scalar tvd, Scalar p, Scalar h, Scalar mdot, Scalar diameter,
-                          Scalar sinTheta, Scalar direction) const
+    ProfilePoint pointAt_(Scalar md, Scalar tvd, Scalar p, Scalar h, const Composition& z, Scalar mdot,
+                          Scalar diameter, Scalar sinTheta, Scalar direction) const
     {
-        const auto s = Fluid::state(p, h);
+        const auto s = Fluid::state(p, h, z);
         const Scalar area = 0.25 * M_PI * diameter * diameter;
         const Mix m = mix_(s, mdot / area, sinTheta, direction);
         ProfilePoint pt;
@@ -597,6 +621,7 @@ private:
         pt.kineticEnergy = m.kinetic;
         pt.heatLossRate = mdot > 0.0 ? options_.heatLoss.coefficient * (s.temperature - ambientTemperature_(tvd)) : 0.0;
         pt.region = s.region;
+        pt.composition.assign(z.begin(), z.end());
         return pt;
     }
 
@@ -614,7 +639,7 @@ private:
      * increases if b is above a. Steps of at most maxStep_ are taken, each solved by iteration
      * for the (p, h) at its end.
      */
-    void march_(Scalar& p, Scalar& h, Scalar mdot, const Node& a, const Node& b, Scalar diameter,
+    void march_(Scalar& p, Scalar& h, const Composition& z, Scalar mdot, const Node& a, const Node& b, Scalar diameter,
                 Scalar roughness, std::vector<ProfilePoint>* prof) const
     {
         const Scalar length = std::abs(b.md - a.md);
@@ -629,7 +654,7 @@ private:
 
         for (int step = 1; step <= n; ++step) {
             const Scalar tvdEnd = a.tvd + (b.tvd - a.tvd) * step / n;
-            const auto sa = Fluid::state(p, h);
+            const auto sa = Fluid::state(p, h, z);
             const Mix ma = mix_(sa, G, sinTheta, direction);
             Scalar pb = p;
             Scalar hb = h;
@@ -637,16 +662,16 @@ private:
                 // no flow: a static column, in thermal equilibrium with the formation if the well loses heat
                 for (int it = 0; it < 5; ++it) {
                     if (ua > 0.0) {
-                        hb = Fluid::injectionEnthalpy(pb, ambientTemperature_(tvdEnd), false);
+                        hb = Fluid::equilibriumEnthalpy(pb, ambientTemperature_(tvdEnd), z);
                     }
-                    const auto sb = Fluid::state(pb, hb);
+                    const auto sb = Fluid::state(pb, hb, z);
                     pb = p - 0.5 * (ma.rho + sb.density) * gravity * rise;
                 }
             }
             else {
                 bool converged = false;
                 for (int it = 0; it < 200 && !converged; ++it) {
-                    const auto sb = Fluid::state(pb, hb);
+                    const auto sb = Fluid::state(pb, hb, z);
                     const Mix mb = mix_(sb, G, sinTheta, direction);
                     const Scalar rhoNoSlip = 0.5 * (sa.density + sb.density);
                     const Scalar mu = 0.5 * (sa.viscosity + sb.viscosity);
@@ -666,7 +691,7 @@ private:
                     if (ua > 0.0) {
                         // Newton on the stiff temperature term: d(heat loss/mdot)/dh = ua dl / (mdot cp)
                         const Scalar dh = 1.0e3;
-                        const Scalar dTdh = (Fluid::state(pb, hb + dh).temperature - sb.temperature) / dh;
+                        const Scalar dTdh = (Fluid::state(pb, hb + dh, z).temperature - sb.temperature) / dh;
                         omega /= 1.0 + ua * dl / mdot * std::max(dTdh, 0.0);
                     }
                     pb += (pNew - pb) * (it < 30 ? 1.0 : 0.5);
@@ -680,7 +705,7 @@ private:
             h = hb;
             if (prof && step < n) {
                 const Scalar f = static_cast<Scalar>(step) / n;
-                prof->push_back(pointAt_(a.md + (b.md - a.md) * f, tvdEnd, p, h, mdot, diameter, sinTheta, direction));
+                prof->push_back(pointAt_(a.md + (b.md - a.md) * f, tvdEnd, p, h, z, mdot, diameter, sinTheta, direction));
             }
         }
     }
@@ -695,10 +720,16 @@ private:
         }
         const auto locate = [&](std::size_t i, std::size_t j) {
             // between the points i (upstream) and j with different regions
-            const int boundary = std::min(prof[i].region, prof[j].region);
-            const Scalar mi = Fluid::phaseChangeMargin(prof[i].pressure, prof[i].enthalpy, boundary);
-            const Scalar mj = Fluid::phaseChangeMargin(prof[j].pressure, prof[j].enthalpy, boundary);
-            const Scalar w = std::abs(mi - mj) > 0.0 ? std::clamp(mi / (mi - mj), Scalar(0), Scalar(1)) : 0.5;
+            Scalar w = 0.5;   // the middle of the step if the fluid has no margin to the boundary
+            if constexpr (requires(const Composition& zc) { Fluid::phaseChangeMargin(Scalar(0), Scalar(0), zc, 0); }) {
+                const int boundary = std::min(prof[i].region, prof[j].region);
+                Composition zi, zj;
+                std::copy(prof[i].composition.begin(), prof[i].composition.end(), zi.begin());
+                std::copy(prof[j].composition.begin(), prof[j].composition.end(), zj.begin());
+                const Scalar mi = Fluid::phaseChangeMargin(prof[i].pressure, prof[i].enthalpy, zi, boundary);
+                const Scalar mj = Fluid::phaseChangeMargin(prof[j].pressure, prof[j].enthalpy, zj, boundary);
+                w = std::abs(mi - mj) > 0.0 ? std::clamp(mi / (mi - mj), Scalar(0), Scalar(1)) : 0.5;
+            }
             r.phaseChangeMd = prof[i].md + w * (prof[j].md - prof[i].md);
             r.phaseChangePressure = prof[i].pressure + w * (prof[j].pressure - prof[i].pressure);
         };
