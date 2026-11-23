@@ -1,0 +1,58 @@
+.TH PHPVT "1" "November 2026" "phpvt" "User Commands"
+.SH NAME
+phpvt \- compute and print properties of pure water/steam or pure CO2 as a function of pressure and enthalpy
+.SH SYNOPSIS
+.B phpvt
+\fI\,FLUID\/\fR \fI\,PROPERTY\/\fR \fI\,PHASE\/\fR \fI\,PRESSURE\/\fR
+\fI\,TEMPERATURE\/\fR
+.br
+.B phpvt
+\fI\,FLUID\/\fR \fI\,PROPERTY\/\fR \fI\,PHASE\/\fR \fI\,PRESSURE\/\fR
+\-\-h=\fI\,ENTHALPY\/\fR
+.br
+.B phpvt
+\fI\,FLUID\/\fR \fI\,PROPERTY\/\fR \fI\,PHASE\/\fR \fI\,PRESSURE\/\fR
+\-\-x=\fI\,QUALITY\/\fR
+.SH DESCRIPTION
+phpvt evaluates the pressure-enthalpy flash used by the enthalpy models of flow (flow_steam
+for water, flow_co2store for CO2) at one state: the same code as the simulators, so the numbers
+are those of a cell with this pressure and enthalpy. FLUID is steam or co2. PRESSURE is in bar and
+TEMPERATURE in Celsius. With TEMPERATURE the state is the single-phase fluid at that temperature
+(liquid below the saturation temperature at the pressure, gas above); a state inside the two-phase
+region is given by its enthalpy (\-\-h, in kJ/kg) or by its gas mass fraction on the saturation line (\-\-x).
+.PP
+PROPERTY, the property computed, may be one of
+.RS
+.nf
+- density (kg/m3)
+- viscosity (Pa s)
+- enthalpy (J/kg, of the phase, or of the mixture if PHASE is not liquid or gas)
+- temperature (Celsius)
+- quality (gas mass fraction)
+- saturation (volume fraction of PHASE)
+- region (0 liquid, 1 two-phase, 2 gas)
+- Tsat (saturation temperature, Celsius)
+- all (every property of the state)
+.RE
+.PP
+PHASE is liquid or gas (water and steam are also accepted for steam); it is not used by temperature,
+quality, region, Tsat and all, but must be given.
+.SH OPTIONS
+.TP
+\fB\-\-h\fR=\fI\,KJ_PER_KG\/\fR
+specific enthalpy instead of the temperature. The enthalpy of CO2 is 0 at 288.71 K and 1 atm.
+.TP
+\fB\-\-x\fR=\fI\,QUALITY\/\fR
+gas mass fraction on the saturation line instead of the temperature.
+.TP
+\fB\-\-raw\fR
+steam only: the raw IAPWS-IF97 flash instead of the tables used by the simulator.
+.TP
+\fB\-\-help\fR
+print help and exit.
+.SH EXAMPLES
+.nf
+phpvt steam density liquid 10 150
+phpvt steam all mix 10 \-\-x=0.5
+phpvt co2 density gas 60 \-\-h=\-150
+.fi

@@ -929,6 +929,7 @@ list(APPEND PROGRAM_SOURCE_FILES
   examples/opmhash.cpp
   examples/make_ext_smry.cpp
   examples/co2brinepvt.cpp
+  examples/phpvt.cpp
   examples/hysteresis.cpp
   examples/plot_ms_wells.cpp
 )
