@@ -506,7 +506,13 @@ private:
         s.massFraction_[waterPhaseIdx][FS::CO2Idx] = X;
         s.massFraction_[waterPhaseIdx][FS::BrineIdx] = 1.0 - X;
 
-        // CO2-rich phases: pure CO2 densities, the brine (water vapour) content Y
+        // CO2-rich phases: pure CO2 densities and viscosities, the brine (water vapour) content Y.
+        // The density and the viscosity do not depend on Y: this is the same simplification as in Opm::Co2GasPvt of the
+        // black-oil CO2STORE model, which uses CO2::gasDensity (pure CO2) and has the ideal mixing
+        // 1/rho = Y/rho_H2O + (1-Y)/rho_CO2 commented out. Y enters the composition and the phase enthalpy only.
+        // The error is of the order of 0.6 times the mole fraction of water in the CO2-rich phase (an estimate for ideal
+        // mixing: under about 1 % at 0.3-0.5 % water by mass, more at high temperature). The component masses stay consistent,
+        // S rho (1-Y) of CO2 and S rho Y of brine add up to S rho.
         const Evaluation hwv = FS::waterVaporEnthalpy(T, p);
         const Evaluation Sc = 1.0 - Sw;
         const Evaluation So = Sc * c.liquidVolumeFraction;
